@@ -39,6 +39,10 @@ DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025  # a spine has at most 2.5% of the cell'
 # the soma radius being sqrt(soma surface area / 4 pi).  Longer thin parts are
 # processes, so dendrite (README / D-10).
 DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII = 1.5
+# D-16: a spine (after its chunks are merged) smaller than this fraction of the cell's surface
+# joins the soma or dendrite it attaches to.  0 turns it off.
+DEFAULT_SPINE_MIN_AREA_FRACTION = 0.0002
+LABEL_RULES = ("structure", "sdf")
 
 
 @dataclass
@@ -521,6 +525,11 @@ class _Regularizer:
         limit = rule.spine_max_length_soma_radii
         if limit is not None and limit > 0 and self.vertices is not None:  # <= 0 or None: no limit
             max_len = limit * float(np.sqrt(area[self.soma] / (4 * np.pi)))
+        if rule.label_rule == "structure":
+            self.spine_threshold = thr  # logged only: the structure rule does not use thickness
+            return self._kinds_structure(area, forced, spine_forced, total, max_len)
+        if rule.label_rule != "sdf":
+            raise ValueError(f"label_rule must be one of {LABEL_RULES}, got {rule.label_rule!r}")
         too_long = 0
         out = []
         for i in range(n):
@@ -546,6 +555,81 @@ class _Regularizer:
         self.report.spine_max_length = max_len
         self.spine_threshold = thr
         return out
+
+    def _kinds_structure(self, area, forced, spine_forced, total, max_len) -> list[str]:
+        """D-15 label rule.  Dendrites are processes: a part too big or too long to be a
+        spine (more than ``spine_max_area_fraction`` of the surface, or longer than the
+        spine length limit), and every part on the path from the soma to one.  Each
+        remaining connected group of parts is one protrusion off the soma or a dendrite:
+        a spine, unless the group as a whole is too big or long, then dendrite.  Spine
+        groups are merged into one part by ``merge_spine_pieces``, so a spine only
+        touches the soma or dendrites.  Thickness is not used: next to the soma a spine
+        base reads as thick as the soma (see README)."""
+        n = len(area)
+        lim_area = self.rule.spine_max_area_fraction * total
+        spine_only = spine_forced & ~forced
+        too_long = 0
+
+        def too_big(ids) -> bool:
+            nonlocal too_long
+            if float(area[ids].sum()) > lim_area:
+                return True
+            if max_len is not None and self._extent(ids) > max_len:
+                too_long += 1
+                return True
+            return False
+
+        _, _, adj = self._adjacency()
+        out = [SPINE] * n
+        out[self.soma] = SOMA
+        process = [i for i in range(n) if i != self.soma and not spine_only[i]
+                   and (forced[i] or too_big([i]))]
+        parent = {self.soma: -1}
+        dq = deque([self.soma])
+        while dq:
+            x = dq.popleft()
+            for y in sorted(adj[x]):
+                if y not in parent and not spine_only[y]:
+                    parent[y] = x
+                    dq.append(y)
+        for p in process:
+            x = p
+            while x not in (-1, self.soma) and out[x] != DENDRITE:
+                out[x] = DENDRITE
+                x = parent.get(x, -1)  # unreachable (only through forced spines): fix_orphans
+        seen: set[int] = set()
+        for i in range(n):
+            if out[i] != SPINE or i in seen:
+                continue
+            comp, st = [], [i]
+            seen.add(i)
+            while st:
+                x = st.pop()
+                comp.append(x)
+                for y in adj[x]:
+                    if y not in seen and out[y] == SPINE:
+                        seen.add(y)
+                        st.append(y)
+            if len(comp) > 1 and too_big(comp):
+                for x in comp:
+                    if not spine_only[x]:
+                        out[x] = DENDRITE
+        self.report.too_long_for_spine = too_long
+        self.report.spine_max_length = max_len
+        return out
+
+    def _extent(self, ids) -> float:
+        """Extent along the principal axis of the union of parts ``ids``."""
+        ids = [int(i) for i in ids]
+        if len(ids) == 1:
+            return self._length(ids[0])
+        faces = np.flatnonzero(np.isin(self.labels, ids))
+        v = self.vertices[np.unique(self.faces[faces])]
+        if len(v) < 3:
+            return 0.0
+        v = v - v.mean(axis=0)
+        axis = np.linalg.eigh(np.cov(v.T))[1][:, -1]
+        return float(np.ptp(v @ axis))
 
     def _length(self, i: int) -> float:
         """Extent of part i along its principal axis (cached per face set)."""
@@ -598,6 +682,7 @@ class _Regularizer:
         for a, b in pairs.tolist():
             if kinds[a] == SPINE and kinds[b] == SPINE and a not in touched and b not in touched:
                 small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
+                self._case("spine_chunks_merged", small, big)
                 self.merge(small, big, "spine_pieces")
                 touched.update((a, b))
                 did = True
@@ -712,6 +797,30 @@ class _Regularizer:
         self.merge(small, big, "dendrite_cycle")
         return True
 
+    def merge_small_spines(self, loops, kinds) -> bool:
+        """D-16: a spine smaller than ``spine_min_area_fraction`` of the surface joins the
+        soma or dendrite it attaches to (through its smallest loop, its neck)."""
+        frac = self.rule.spine_min_area_fraction
+        if not frac or frac <= 0:
+            return False
+        area = np.bincount(self.labels, weights=self.face_areas, minlength=len(kinds))
+        limit = frac * float(self.face_areas.sum())
+        best: dict[int, tuple[float, int]] = {}
+        for part, loop, nb in loops:
+            if kinds[part] != SPINE or area[part] >= limit or self.vertices is None:
+                continue
+            a = _loop_area(self.vertices, loop.vertices)
+            if part not in best or a < best[part][0]:
+                best[part] = (a, int(nb[0]))
+        did = False
+        for part, (_, target) in sorted(best.items()):
+            if kinds[target] == SPINE:
+                continue  # (cannot happen after merge_spine_pieces)
+            self._case("spine_below_min_area", part, target)
+            self.merge(part, target, "spine_below_min_area")
+            did = True
+        return did
+
     def fix_dents(self, loops) -> bool:
         """A leaf part (one boundary loop) whose closed volume is not positive is a
         flat or concave patch, not a protrusion: it cannot be a compartment, so it
@@ -780,6 +889,8 @@ class _Regularizer:
                 continue
             if self.fix_dendrite_cycles(kinds):
                 continue
+            if self.merge_small_spines(loops, kinds):
+                continue
             return self.labels, self.soma, kinds, loops
         raise RuntimeError("could not regularize part boundaries; try a larger lambda or min_faces")
 
@@ -798,6 +909,8 @@ class KindRule:
     spine_max_area_fraction: float = DEFAULT_SPINE_MAX_AREA_FRACTION
     spine_max_faces: int | None = None
     spine_max_length_soma_radii: float | None = DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII
+    spine_min_area_fraction: float = DEFAULT_SPINE_MIN_AREA_FRACTION  # D-16; 0 = off
+    label_rule: str = "structure"  # D-15 rule, or "sdf": the thinness percentile rule of PR #1
 
 
 @dataclass

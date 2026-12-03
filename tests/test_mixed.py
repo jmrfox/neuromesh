@@ -67,7 +67,7 @@ def test_spine_length_limit():
     assert sum(p.label == "spine" for p in off.parts) == 3
     assert sum(p.label == "spine" for p in tight.parts) == 0
     assert tight.log["too_long_for_spine"] == 3
-    assert "length <=" in tight.log["spine_rule"]
+    assert "soma radii" in tight.log["spine_rule"]
 
 
 def test_spine_max_length_zero_means_no_limit_in_python_too():
@@ -78,4 +78,4 @@ def test_spine_max_length_zero_means_no_limit_in_python_too():
         r = partition_mesh(m, cut_mode="edge", spine_max_length=off)
         assert sum(p.label == "spine" for p in r.parts) == 3, off
         assert r.log["too_long_for_spine"] == 0
-        assert "length <=" not in r.log["spine_rule"]
+        assert "soma radii" not in r.log["spine_rule"]

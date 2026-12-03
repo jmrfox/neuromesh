@@ -181,7 +181,7 @@ def test_small_part_on_a_handle_becomes_a_spine():
     from neuromesh.partition.synthetic import make_synthetic_neuron
 
     syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
-    result = partition_mesh(syn.mesh, cut_mode="edge", spine_sdf_percentile=0)
+    result = partition_mesh(syn.mesh, cut_mode="edge", spine_sdf_percentile=0, label_rule="sdf")
     assert result.checks.ok, result.checks.failures
     spines = [p for p in result.parts if p.label == "spine"]
     assert len(spines) == 1
