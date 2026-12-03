@@ -268,6 +268,7 @@ def partition_mesh(
         regularize_pinches=reg.pinches_fixed,
         regularize_triple_fixes=reg.triple_fixes,
         regularize_spines_relabelled_dendrite=reg.spines_relabelled_dendrite,
+        regularize_dendrites_relabelled_spine=reg.dendrites_relabelled_spine,
         regularize_merges=len(reg.merges),
         regularize_merge_rules=dict(_count(r for _, _, r in reg.merges)),
         spine_sdf_threshold=f"{tree.spine_sdf_threshold:.6g}",

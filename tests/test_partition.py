@@ -170,3 +170,22 @@ def test_contact_caps_are_shared(handle_partition):
     np.testing.assert_allclose(
         np.cross(tp[:, 1] - tp[:, 0], tp[:, 2] - tp[:, 0]).sum(0),
         -np.cross(tc[:, 1] - tc[:, 0], tc[:, 2] - tc[:, 0]).sum(0), atol=1e-12)
+
+
+def test_small_part_on_a_handle_becomes_a_spine():
+    """Tunnels occur only in spines (D-9.4): with the thinness rule switched off,
+    no part is thin, yet the small part on a handle is still relabelled spine,
+    while the ordinary spines (no handle) stay dendrite."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition import partition_mesh
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
+    result = partition_mesh(syn.mesh, cut_mode="edge", spine_sdf_percentile=0)
+    assert result.checks.ok, result.checks.failures
+    spines = [p for p in result.parts if p.label == "spine"]
+    assert len(spines) == 1
+    assert result.log["regularize_dendrites_relabelled_spine"] == 1
+    assert [c["kind"] for c in result.log["handle_cases"]] == ["handle_small_part_relabelled_spine"]
+    con = [j for j in result.junctions if j.kind == "contact"]
+    assert len(con) == 1 and con[0].parts[1] == spines[0].id

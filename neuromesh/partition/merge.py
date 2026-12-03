@@ -336,6 +336,7 @@ class _Regularizer:
         self.face_areas = np.asarray(face_areas, dtype=np.float64)
         self.rule = rule
         self.forced_dendrite = np.zeros(len(self.labels), dtype=bool)
+        self.forced_spine = np.zeros(len(self.labels), dtype=bool)
         self.spine_threshold = 0.0
         self._reported: set = set()
 
@@ -504,6 +505,7 @@ class _Regularizer:
         cnt = np.bincount(self.labels, minlength=n)
         area = np.bincount(self.labels, weights=self.face_areas, minlength=n)
         forced = np.bincount(self.labels, weights=self.forced_dendrite.astype(float), minlength=n) > 0.5 * cnt
+        spine_forced = np.bincount(self.labels, weights=self.forced_spine.astype(float), minlength=n) > 0.5 * cnt
         rule = self.rule
         thr = compute_percentile(med.tolist(), rule.spine_sdf_percentile)
         total = float(self.face_areas.sum())
@@ -511,6 +513,8 @@ class _Regularizer:
         for i in range(n):
             if i == self.soma:
                 out.append(SOMA)
+            elif spine_forced[i] and not forced[i]:
+                out.append(SPINE)  # small part on a handle: tunnels only occur in spines
             elif (
                 not forced[i]
                 and cnt[i] >= rule.min_spine_faces
@@ -538,6 +542,18 @@ class _Regularizer:
         own, oth = self.labels[h // 3], self.labels[self.twin // 3]
         verts = np.unique(self.src[(own == a) & (oth == b)])
         self.report.cases.append({"kind": kind, "vertices": verts})
+
+    def _small(self, i: int) -> bool:
+        """Small enough to be a spine (area cap), and not forced to dendrite."""
+        sel = self.labels == i
+        if self.forced_dendrite[sel].mean() > 0.5:
+            return False
+        return float(self.face_areas[sel].sum()) <= self.rule.spine_max_area_fraction * float(self.face_areas.sum())
+
+    def _force_spine(self, i: int, other: int, kind: str):
+        self._case(kind, i, other)
+        self.forced_spine[self.labels == i] = True
+        self.report.dendrites_relabelled_spine += 1
 
     def merge_spine_pieces(self, kinds) -> bool:
         """D-9.5: adjacent spine-labelled parts are pieces of one spine: merge them."""
@@ -577,7 +593,11 @@ class _Regularizer:
 
     def fix_dendrite_handles(self, loops, kinds) -> bool:
         """D-9.4: two non-spine parts sharing 2+ loops.  Dendrite-dendrite pairs are
-        merged; a pair involving the soma is never merged (it stays a contact)."""
+        merged; a pair involving the soma is never merged (it stays a contact).
+
+        Tunnels occur only in spines: if one of the two parts is small enough to be
+        a spine (a thick head or stubby spine the thinness rule called dendrite),
+        it is relabelled spine instead, and the handle becomes attachment + contact."""
         seen: dict[tuple[int, int], list] = defaultdict(list)
         for part, loop, nb in loops:
             other = int(nb[0])
@@ -587,15 +607,20 @@ class _Regularizer:
         did = False
         touched: set[int] = set()
         for (a, b), ls in seen.items():
-            if len(ls) < 2 or SPINE in (kinds[a], kinds[b]):
-                continue
+            if len(ls) < 2 or SPINE in (kinds[a], kinds[b]) or a in touched or b in touched:
+                continue  # (touched: merged earlier in this pass, so ``loops`` is stale for it)
+            small_parts = [x for x in (a, b) if kinds[x] == DENDRITE and self._small(x)]
+            if small_parts:
+                if did:
+                    continue  # relabel on the next, fresh pass
+                x = min(small_parts, key=lambda q: sizes[q])
+                self._force_spine(x, b if x == a else a, "handle_small_part_relabelled_spine")
+                return True
             key = ("handle", min(a, b), max(a, b))
             if SOMA in (kinds[a], kinds[b]):
                 if key not in self._reported:
                     self._reported.add(key)
                     self._case("handle_soma_dendrite_kept_as_contact", a, b)
-                continue
-            if a in touched or b in touched:
                 continue
             self._case("handle_dendrite_dendrite_merged", a, b)
             small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
@@ -637,10 +662,16 @@ class _Regularizer:
                 py.append(parent[py[-1]])
         cycle = px + py[-2::-1]
         edges = list(zip(cycle, cycle[1:] + cycle[:1]))
+        sizes = self.sizes()
+        small_parts = [x for x in cycle if kinds[x] == DENDRITE and self._small(x)]
+        if small_parts:
+            x = min(small_parts, key=lambda q: sizes[q])
+            i = cycle.index(x)
+            self._force_spine(x, cycle[i - 1], "cycle_small_part_relabelled_spine")
+            return True
         dd = [(a, b) for a, b in edges if kinds[a] == DENDRITE and kinds[b] == DENDRITE]
         if not dd:
             raise RuntimeError(f"cycle through parts {cycle} has no dendrite-dendrite edge to merge")
-        sizes = self.sizes()
         a, b = min(dd, key=lambda e: min(sizes[e[0]], sizes[e[1]]))
         self._case("cycle_through_soma_dendrite_merged", a, b)
         small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
@@ -690,6 +721,7 @@ class RegularizeReport:
     pinches_fixed: int = 0
     triple_fixes: int = 0
     spines_relabelled_dendrite: int = 0
+    dendrites_relabelled_spine: int = 0
     merges: list[tuple[int, int, str]] = field(default_factory=list)
     cases: list[dict] = field(default_factory=list)
     iterations: int = 0
@@ -835,6 +867,10 @@ def build_part_graph(
     new_kinds = [kinds[o] for o in order]
     parent = [-1] + [int(new_id[parent_old[o]]) for o in order[1:]]
     vf = r.vf
+    uniq = {}
+    for c in report.cases:
+        uniq.setdefault((c["kind"], tuple(c["vertices"].tolist())), c)
+    report.cases = list(uniq.values())
     for c in report.cases:
         fs = vf[c["vertices"]].indices if len(c["vertices"]) else np.zeros(0, int)
         c["parts"] = sorted({int(x) for x in new_labels[fs]})
