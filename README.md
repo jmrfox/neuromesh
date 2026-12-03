@@ -83,9 +83,11 @@ merging a spine into its neighbour:
 - **Spines are never merged into the soma or a dendrite because of a handle.** Spine-labelled pieces of one spine
   split across a handle are merged into one spine.
 - **A handle or cycle through soma/dendrite parts only** is logged under `handle_cases` with the part ids and
-  location. If both parts are dendrite pieces, they are merged. Nothing is ever merged into the soma: a
-  soma–dendrite double loop stays a contact. A thin "spine" that is the only link to a dendrite piece is
-  relabelled dendrite.
+  location. Since tunnels occur only in spines, a spine-sized part on it (at most `--spine-max-area-fraction` of
+  the surface), typically a thick spine head or a stubby spine that the thinness rule called dendrite, is
+  relabelled **spine**. The handle then becomes that spine's attachment plus a contact. Otherwise, two dendrite
+  pieces are merged. Nothing is ever merged into the soma: a soma–dendrite double loop stays a contact. A thin
+  "spine" that is the only link to a dendrite piece is relabelled dendrite.
 
 ### Labels
 
