@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .polygon import triangulate_loop
 from .topology import (
     NonSimpleLoopError,
     halfedges,
@@ -684,8 +685,9 @@ class _Regularizer:
     def fix_dents(self, loops) -> bool:
         """A leaf part (one boundary loop) whose closed volume is not positive is a
         flat or concave patch, not a protrusion: it cannot be a compartment, so it
-        joins its only neighbour (the soma included).  Volume is taken with the apex
-        at the loop centroid, where a fan cap contributes nothing."""
+        joins its only neighbour (the soma included).  The volume is measured with
+        the cap the output would use (earcut, and the fan fallback): a dent by
+        either counts."""
         if not self.merge_dents:
             return False
         per_part = defaultdict(list)
@@ -700,10 +702,16 @@ class _Regularizer:
             loop, nb = ls[0]
             if part in touched or nb in touched:
                 continue
-            c = V[loop.vertices].mean(axis=0)
-            t = V[F[self.labels == part]] - c
-            vol = float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
-            if vol > 0:
+            pts = V[loop.vertices]
+            c = pts.mean(axis=0)
+            surf = _tet_volume(V[F[self.labels == part]] - c)
+            vols = []
+            for fan in (False, True):
+                tri = triangulate_loop(pts, force_fan=fan)
+                cap_pts = pts if tri.center is None else np.vstack([pts, tri.center[None, :]])
+                # the loop runs in this part's direction; its cap faces the other way
+                vols.append(surf + _tet_volume(cap_pts[tri.triangles[:, ::-1]] - c))
+            if min(vols) > 0:
                 continue
             self._case("dent_merged", part, nb)
             self.merge(part, nb, "dent")
@@ -738,6 +746,11 @@ class _Regularizer:
                 continue
             return self.labels, self.soma, kinds, loops
         raise RuntimeError("could not regularize part boundaries; try a larger lambda or min_faces")
+
+
+def _tet_volume(tris: np.ndarray) -> float:
+    """Signed volume of the triangles' cones from the origin."""
+    return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6.0)
 
 
 @dataclass
