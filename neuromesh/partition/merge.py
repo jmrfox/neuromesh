@@ -351,6 +351,7 @@ class _Regularizer:
         self.merge_dents = merge_dents and vertices is not None
         self.spine_threshold = 0.0
         self._reported: set = set()
+        self.small_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces D-16 moved into a parent
 
     # -- helpers ----------------------------------------------------------------
 
@@ -557,66 +558,17 @@ class _Regularizer:
         return out
 
     def _kinds_structure(self, area, forced, spine_forced, total, max_len) -> list[str]:
-        """D-15 label rule.  Dendrites are processes: a part too big or too long to be a
-        spine (more than ``spine_max_area_fraction`` of the surface, or longer than the
-        spine length limit), and every part on the path from the soma to one.  Each
-        remaining connected group of parts is one protrusion off the soma or a dendrite:
-        a spine, unless the group as a whole is too big or long, then dendrite.  Spine
-        groups are merged into one part by ``merge_spine_pieces``, so a spine only
-        touches the soma or dendrites.  Thickness is not used: next to the soma a spine
-        base reads as thick as the soma (see README)."""
-        n = len(area)
-        lim_area = self.rule.spine_max_area_fraction * total
-        spine_only = spine_forced & ~forced
-        too_long = 0
-
-        def too_big(ids) -> bool:
-            nonlocal too_long
-            if float(area[ids].sum()) > lim_area:
-                return True
-            if max_len is not None and self._extent(ids) > max_len:
-                too_long += 1
-                return True
-            return False
-
-        _, _, adj = self._adjacency()
-        out = [SPINE] * n
-        out[self.soma] = SOMA
-        process = [i for i in range(n) if i != self.soma and not spine_only[i]
-                   and (forced[i] or too_big([i]))]
-        parent = {self.soma: -1}
-        dq = deque([self.soma])
-        while dq:
-            x = dq.popleft()
-            for y in sorted(adj[x]):
-                if y not in parent and not spine_only[y]:
-                    parent[y] = x
-                    dq.append(y)
-        for p in process:
-            x = p
-            while x not in (-1, self.soma) and out[x] != DENDRITE:
-                out[x] = DENDRITE
-                x = parent.get(x, -1)  # unreachable (only through forced spines): fix_orphans
-        seen: set[int] = set()
-        for i in range(n):
-            if out[i] != SPINE or i in seen:
-                continue
-            comp, st = [], [i]
-            seen.add(i)
-            while st:
-                x = st.pop()
-                comp.append(x)
-                for y in adj[x]:
-                    if y not in seen and out[y] == SPINE:
-                        seen.add(y)
-                        st.append(y)
-            if len(comp) > 1 and too_big(comp):
-                for x in comp:
-                    if not spine_only[x]:
-                        out[x] = DENDRITE
+        """D-15 label rule (see ``structure_kinds``) on the current parts."""
+        pairs, counts = _boundary_pairs(self.labels, self.twin)
+        kinds, too_long = structure_kinds(
+            len(area), self.soma, area, self.rule.spine_max_area_fraction * total,
+            self._extent if max_len is not None else None, max_len,
+            {(int(a), int(b)): int(c) for (a, b), c in zip(pairs.tolist(), counts.tolist())},
+            spine_only=spine_forced & ~forced, forced=forced,
+        )
         self.report.too_long_for_spine = too_long
         self.report.spine_max_length = max_len
-        return out
+        return kinds
 
     def _extent(self, ids) -> float:
         """Extent along the principal axis of the union of parts ``ids``."""
@@ -654,12 +606,12 @@ class _Regularizer:
             adj[b].add(a)
         return pairs, counts, adj
 
-    def _case(self, kind: str, a: int, b: int):
+    def _case(self, kind: str, a: int, b: int, **extra):
         """Record a handle/cycle case by the vertices on the a/b boundary (ids stay valid)."""
         h = np.arange(len(self.twin))
         own, oth = self.labels[h // 3], self.labels[self.twin // 3]
         verts = np.unique(self.src[(own == a) & (oth == b)])
-        self.report.cases.append({"kind": kind, "vertices": verts})
+        self.report.cases.append({"kind": kind, "vertices": verts, **extra})
 
     def _small(self, i: int) -> bool:
         """Small enough to be a spine (area cap), and not forced to dendrite."""
@@ -799,24 +751,43 @@ class _Regularizer:
 
     def merge_small_spines(self, loops, kinds) -> bool:
         """D-16: a spine smaller than ``spine_min_area_fraction`` of the surface joins the
-        soma or dendrite it attaches to (through its smallest loop, its neck)."""
+        soma or dendrite it attaches to (``attachment_neighbour``: the neighbour it shares
+        the most boundary with).  A spine with a tunnel is kept, so the tunnel stays inside
+        a spine (D-9): one with more than one boundary loop, a handle spine (``forced
+        spine``) or a spine whose own surface has a handle (genus > 0).  Kept spines are
+        logged once each as ``spine_below_min_area_kept`` with the reason."""
         frac = self.rule.spine_min_area_fraction
-        if not frac or frac <= 0:
+        if not frac or frac <= 0 or self.vertices is None:
             return False
         area = np.bincount(self.labels, weights=self.face_areas, minlength=len(kinds))
         limit = frac * float(self.face_areas.sum())
-        best: dict[int, tuple[float, int]] = {}
+        per_part: dict[int, list] = defaultdict(list)
         for part, loop, nb in loops:
-            if kinds[part] != SPINE or area[part] >= limit or self.vertices is None:
-                continue
-            a = _loop_area(self.vertices, loop.vertices)
-            if part not in best or a < best[part][0]:
-                best[part] = (a, int(nb[0]))
+            if kinds[part] == SPINE and area[part] < limit:
+                per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
         did = False
-        for part, (_, target) in sorted(best.items()):
+        for part, ls in sorted(per_part.items()):
+            sel = self.labels == part
+            reason = None
+            if len(ls) > 1:
+                reason = f"{len(ls)} boundary loops (tunnel or contact)"
+            elif self.forced_spine[sel].mean() > 0.5:
+                reason = "handle spine"
+            else:
+                g = patch_genus(self.faces[sel])
+                if g > 0:
+                    reason = f"its surface has genus {g}"
+            if reason is not None:
+                key = ("small_kept", tuple(np.flatnonzero(sel)[:3].tolist()), int(sel.sum()))
+                if key not in self._reported:
+                    self._reported.add(key)
+                    self._case("spine_below_min_area_kept", part, ls[0][0], reason=reason)
+                continue
+            target = attachment_neighbour([(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls])[0]
             if kinds[target] == SPINE:
                 continue  # (cannot happen after merge_spine_pieces)
             self._case("spine_below_min_area", part, target)
+            self.small_spine_faces[sel] = True
             self.merge(part, target, "spine_below_min_area")
             did = True
         return did
@@ -900,6 +871,150 @@ def _tet_volume(tris: np.ndarray) -> float:
     return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6.0)
 
 
+def structure_kinds(
+    n: int,
+    soma: int,
+    area: np.ndarray,
+    lim_area: float,
+    extent,
+    max_len: float | None,
+    shared: dict[tuple[int, int], int],
+    spine_only: np.ndarray | None = None,
+    forced: np.ndarray | None = None,
+) -> tuple[list[str], int]:
+    """D-15 label rule.  Returns (kind per part, count labelled dendrite by length alone).
+
+    - A *process* is a part too big or too long to be a spine: area above ``lim_area``,
+      or ``extent([i])`` above ``max_len`` (``extent`` None: no length limit).  Parts in
+      ``forced`` are processes too; parts in ``spine_only`` are never dendrite.
+    - Processes and every part on the **widest path** from the soma to one are dendrite.
+      The path tree maximizes the narrowest shared boundary along the way (``shared``:
+      shared edge count per part pair; ties: fewer hops, then lower id), so a dendrite
+      trunk wins over a spine neck that happens to touch both the soma and the trunk.
+    - Each remaining connected group of parts is one protrusion: spine, unless the group
+      as a whole is too big or too long, then dendrite.
+    Thickness is not used: next to the soma a spine base reads as thick as the soma.
+    """
+    spine_only = np.zeros(n, dtype=bool) if spine_only is None else np.asarray(spine_only, dtype=bool)
+    forced = np.zeros(n, dtype=bool) if forced is None else np.asarray(forced, dtype=bool)
+    adj: dict[int, dict[int, int]] = defaultdict(dict)
+    for (a, b), c in shared.items():
+        adj[a][b] = c
+        adj[b][a] = c
+    too_long = 0
+
+    def reason(ids) -> str | None:
+        if float(np.sum(area[list(ids)])) > lim_area:
+            return "area"
+        if extent is not None and max_len is not None and extent(list(ids)) > max_len:
+            return "length"
+        return None
+
+    out = [SPINE] * n
+    out[soma] = SOMA
+    process = []
+    for i in range(n):
+        if i == soma or spine_only[i]:
+            continue
+        why = "forced" if forced[i] else reason([i])
+        if why is not None:
+            process.append(i)
+            too_long += why == "length"
+    # widest-path tree (max-bottleneck, Prim style) over parts that may be dendrite
+    import heapq
+
+    best = {soma: (np.inf, 0)}
+    parent = {soma: -1}
+    heap = [(-np.inf, 0, soma)]
+    done: set[int] = set()
+    while heap:
+        _, hops, x = heapq.heappop(heap)
+        if x in done:
+            continue
+        done.add(x)
+        for y in sorted(adj[x]):
+            if y in done or spine_only[y]:
+                continue
+            cand = (min(best[x][0], adj[x][y]), -(best[x][1] + 1))
+            if y not in best or cand > (best[y][0], -best[y][1]):
+                best[y] = (cand[0], best[x][1] + 1)
+                parent[y] = x
+                heapq.heappush(heap, (-cand[0], best[x][1] + 1, y))
+    for p in process:
+        x = p
+        while x not in (-1, soma) and out[x] != DENDRITE:
+            out[x] = DENDRITE
+            x = parent.get(x, -1)  # unreachable (only through forced spines): fix_orphans
+    seen: set[int] = set()
+    for i in range(n):
+        if out[i] != SPINE or i in seen:
+            continue
+        comp, st = [], [i]
+        seen.add(i)
+        while st:
+            x = st.pop()
+            comp.append(x)
+            for y in adj[x]:
+                if y not in seen and out[y] == SPINE:
+                    seen.add(y)
+                    st.append(y)
+        if len(comp) > 1:
+            why = reason(comp)
+            if why is not None:
+                too_long += why == "length"
+                for x in comp:
+                    if not spine_only[x]:
+                        out[x] = DENDRITE
+    return out, too_long
+
+
+def attachment_neighbour(cands) -> tuple[int, int]:
+    """(neighbour, index of the chosen loop) for a spine's loops ``cands``: tuples
+    (neighbour, loop length in edges, loop area[, tie]).  The spine attaches to the
+    neighbour it shares the most boundary with (D-15: once chunks are merged, the neck
+    is inside the part and the base is the widest contact), through its smallest loop
+    to that neighbour (D-9).  Ties: lower ``tie`` (if given), then lower neighbour id."""
+    total: dict[int, int] = defaultdict(int)
+    for c in cands:
+        total[c[0]] += c[1]
+    j = max(sorted(total), key=lambda q: total[q])
+    k = min((i for i, c in enumerate(cands) if c[0] == j),
+            key=lambda i: (cands[i][2], cands[i][3] if len(cands[i]) > 3 else 0.0))
+    return j, k
+
+
+def patch_genus(faces: np.ndarray) -> int:
+    """Genus of a triangle patch (a face subset of a closed edge-manifold mesh):
+    (2c - chi - b) / 2 summed over its pieces, with c pieces, chi = V - E + F and b
+    boundary loops (boundary edges grouped by shared vertices)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    f = np.asarray(faces, dtype=np.int64)
+    if len(f) == 0:
+        return 0
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    ue, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+    verts, vinv = np.unique(f, return_inverse=True)
+    chi = len(verts) - len(ue) + len(f)
+    # pieces: faces joined through shared (interior) edges
+    fid = np.tile(np.arange(len(f)), 3)  # e stacks the (0,1), (1,2), (2,0) edges of all faces in turn
+    inv = inv.reshape(-1)
+    order = np.argsort(inv, kind="stable")
+    a, b = fid[order][:-1], fid[order][1:]
+    same = inv[order][:-1] == inv[order][1:]
+    A = coo_matrix((np.ones(int(same.sum())), (a[same], b[same])), shape=(len(f), len(f)))
+    c = connected_components(A, directed=False)[0]
+    be = ue[cnt == 1]
+    nb = 0
+    if len(be):
+        ids, binv = np.unique(be, return_inverse=True)
+        binv = binv.reshape(-1, 2)
+        B = coo_matrix((np.ones(len(binv)), (binv[:, 0], binv[:, 1])), shape=(len(ids), len(ids)))
+        nb = connected_components(B, directed=False)[0]
+    return int(round((2 * c - chi - nb) / 2))
+
+
 @dataclass
 class KindRule:
     """When a part is a spine: thin, small, not tiny (D-10)."""
@@ -920,7 +1035,9 @@ class RegularizeReport:
     triple_fixes: int = 0
     spines_relabelled_dendrite: int = 0
     dendrites_relabelled_spine: int = 0
-    too_long_for_spine: int = 0  # thin, small parts labelled dendrite by the length limit
+    # parts (sdf rule: thin, small ones) or, under the structure rule, parts and spine groups
+    # labelled dendrite by the length limit alone (their area is under the limit)
+    too_long_for_spine: int = 0
     spine_max_length: float | None = None  # the limit, in mesh units
     merges: list[tuple[int, int, str]] = field(default_factory=list)
     cases: list[dict] = field(default_factory=list)
@@ -953,7 +1070,9 @@ class PartGraph:
     face_count: np.ndarray
     spine_sdf_threshold: float
     report: RegularizeReport
-    attachment_rule: str = "spine neck = shared loop with the smallest cap area (tie: lowest median SDF of the spine faces on the loop)"
+    small_spine_faces: np.ndarray | None = None  # faces D-16 merged into a soma/dendrite part
+    attachment_rule: str = ("spine parent = the neighbour sharing the most boundary with it; attachment = the "
+                             "smallest loop to that neighbour (tie: lowest median SDF of the spine faces on the loop)")
 
 
 def _loop_area(vertices: np.ndarray, loop_vertices: np.ndarray) -> float:
@@ -1011,7 +1130,8 @@ def build_part_graph(
                 parent_old[y] = x
                 order.append(y)
                 dq.append(y)
-    # Spines attach through their neck loop.
+    # Spines attach to the neighbour they share the most boundary with, through the
+    # smallest loop to it (its neck; ties: lowest median SDF of the spine faces on the loop).
     med_face = sdf
     attach_loop: dict[int, tuple[int, np.ndarray]] = {}
     for i in range(n):
@@ -1020,14 +1140,14 @@ def build_part_graph(
         cands = []
         for j in adj[i]:
             for owner, lv in pair_loops[(min(i, j), max(i, j))]:
-                area = _loop_area(vertices, lv)
                 fs = r.vf[lv].indices
                 fs = fs[lab[fs] == i]
                 tie = float(np.median(med_face[fs])) if len(fs) else np.inf
-                cands.append((area, tie, j, owner, lv))
+                cands.append((j, len(lv), _loop_area(vertices, lv), tie, owner, lv))
         if not cands:
             raise RuntimeError(f"spine part {i} has no neighbour")
-        area, _, j, owner, lv = min(cands, key=lambda c: (c[0], c[1]))
+        j, k = attachment_neighbour([c[:4] for c in cands])
+        _, _, _, _, owner, lv = cands[k]
         parent_old[i] = j
         attach_loop[i] = (owner, lv)
     spines = [i for i in range(n) if kinds[i] == SPINE]
@@ -1080,4 +1200,4 @@ def build_part_graph(
     counts = np.bincount(new_labels, minlength=n)
     med = _medians(new_labels, sdf, n)
     return PartGraph(new_labels, new_kinds, parent, specs_att + specs_con, med, counts,
-                     float(r.spine_threshold), report)
+                     float(r.spine_threshold), report, small_spine_faces=r.small_spine_faces.copy())

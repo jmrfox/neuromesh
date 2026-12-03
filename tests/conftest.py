@@ -1,13 +1,30 @@
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data"
+
+
+def _main_checkout(repo: Path) -> Path:
+    """The main checkout of this repository, also when running from a git worktree
+    (whose own folder is not next to sibling repositories)."""
+    try:
+        common = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+        return Path(common).parent if common else repo
+    except (OSError, subprocess.SubprocessError):
+        return repo
+
+
 # C++ reference outputs for the parity test: $NEUROMESH_CGAL_OUTPUT, else ../neuromesh-cgal/data/output
-# next to this repository.  The test skips when the folder is missing.
-CGAL_OUTPUT = Path(os.environ.get("NEUROMESH_CGAL_OUTPUT", REPO.parent / "neuromesh-cgal" / "data" / "output"))
+# next to this repository's main checkout.  The test skips when the folder is missing.
+CGAL_OUTPUT = Path(os.environ.get(
+    "NEUROMESH_CGAL_OUTPUT", _main_checkout(REPO).parent / "neuromesh-cgal" / "data" / "output"))
 
 
 @pytest.fixture(scope="session")

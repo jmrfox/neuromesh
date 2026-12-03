@@ -12,9 +12,10 @@ import pytest
 from .conftest import CGAL_OUTPUT
 
 SESSION = Path("C:/Users/MainUser/.pane/sessions/__orchestration_session_1a52f6c0-899d-4776-87da-8e894bc68a41__")
-# The person's part labels (a hint, D-17) and the run they label; the test skips without them.
+# The person's part labels (a hint, D-17) and the partition run they label (its segment.seg).
+# Override with $NEUROMESH_PART_LABELS and $NEUROMESH_LABELLED_RUN; the test skips without them.
 LABELS = Path(os.environ.get("NEUROMESH_PART_LABELS", SESSION / "labels" / "part_labels_wrapped_v1.json"))
-LABELLED_RUN = LABELS.parent.parent / "viz" / "wrapped_plane_sdf"
+LABELLED_RUN = Path(os.environ.get("NEUROMESH_LABELLED_RUN", SESSION / "viz" / "wrapped_plane_sdf"))
 
 
 def _footed(chunks: int):
@@ -113,6 +114,14 @@ def test_spine_below_min_area_joins_its_parent(synthetic, synthetic_sdf):
     assert len(merged) == 3 - Counter(p.label for p in r.parts)["spine"]
     assert all(m["location"] is not None and m["parts"] for m in merged)
     assert Counter(p.label for p in r.parts)["dendrite"] == 2
+    # each merged spine's faces went to the part it was attached to
+    attach = {j.parts[1]: j.parts[0] for j in keep.junctions if j.kind == "attachment"}
+    for s in spines:
+        now = np.bincount(r.face_parts[keep.face_parts == s.id]).argmax()
+        if r.parts[now].label == "spine":
+            continue
+        parent_now = np.bincount(r.face_parts[keep.face_parts == attach[s.id]]).argmax()
+        assert now == parent_now
 
 
 def test_spines_never_share_a_boundary(synthetic_partition):
@@ -177,3 +186,166 @@ def test_labels_agree_with_the_persons_hint_on_clear_cases(tmp_path):
     clear_spines = [i for i, lab in person.items() if lab == "spine"]
     agree = [Counter(new_label[old == i]).most_common(1)[0][0] == "spine" for i in clear_spines]
     assert np.mean(agree) > 0.85
+
+
+# ----------------------------------------------------------------- review round 1 (F-1 .. F-4)
+
+
+def _kinds(n, area, shared, **kw):
+    from neuromesh.partition.merge import structure_kinds
+
+    area = np.asarray(area, dtype=float)
+    return structure_kinds(n, 0, area, 0.025 * area.sum(), None, None, shared, **kw)[0]
+
+
+def test_dendrite_path_is_the_widest_not_the_fewest_hops():
+    """F-1: soma 0, spine S=1 touching soma and trunk through narrow necks, dendrite root R=2
+    (small), trunk P=3 (a process).  The path to P runs through the wide root, not the spine."""
+    shared = {(0, 1): 5, (0, 2): 40, (2, 3): 40, (1, 3): 5}
+    assert _kinds(4, [50, 0.5, 1, 48.5], shared) == ["soma", "spine", "dendrite", "dendrite"]
+
+
+def test_dendrite_path_through_a_two_chunk_root():
+    """F-1 variant: the root is two chunks (soma-R1-R2-P), one hop longer than via the spine."""
+    shared = {(0, 1): 5, (0, 2): 40, (2, 3): 40, (3, 4): 40, (1, 4): 5}
+    assert _kinds(5, [50, 0.5, 0.5, 0.5, 48.5], shared) == ["soma", "spine", "dendrite", "dendrite", "dendrite"]
+
+
+def test_group_too_big_for_a_spine_becomes_dendrite():
+    """Each of parts 1 and 2 is spine-sized, but together they exceed the area limit."""
+    shared = {(0, 1): 10, (1, 2): 10, (0, 3): 5}
+    area = [96, 1.5, 1.5, 1.0]  # limit 2.5
+    assert _kinds(4, area, shared) == ["soma", "dendrite", "dendrite", "spine"]
+
+
+def test_forced_spine_stays_spine_and_the_path_avoids_it():
+    """A small part relabelled spine on a handle (``spine_only``) is never dendrite; the
+    dendrite path routes around it if it can."""
+    shared = {(0, 1): 40, (1, 3): 40, (0, 2): 10, (2, 3): 10}
+    area = np.array([50, 1, 1, 48.0])
+    only = np.array([False, True, False, False])
+    assert _kinds(4, area, shared, spine_only=only) == ["soma", "spine", "dendrite", "dendrite"]
+
+
+def test_attachment_neighbour_prefers_the_widest_contact():
+    """F-2: a merged spine whose wide foot sits on the soma (0) and whose head touches a
+    dendrite (5) through a small loop attaches to the soma, through its smallest soma loop."""
+    from neuromesh.partition.merge import attachment_neighbour
+
+    cands = [(5, 12, 1.0e4), (0, 90, 1.0e6), (0, 30, 2.0e5)]
+    assert attachment_neighbour(cands) == (0, 2)
+    assert attachment_neighbour([(3, 10, 5.0), (3, 10, 4.0)]) == (3, 1)  # one neighbour: smallest loop
+
+
+def _footed_spine_touching_a_dendrite():
+    """Soma (radius 5) with a spine on a wide foot along +z whose head touches a thin
+    dendrite running up beside it, and a long dendrite below (so the spine is spine-sized);
+    segmented by hand: soma, thin dendrite, foot, neck + head, long dendrite."""
+    pytest.importorskip("manifold3d")
+    import trimesh
+    from manifold3d import Manifold
+
+    # the foot clears the thin dendrite by 0.1, the head overlaps it by 0.1
+    foot_r, foot_h, neck_r, neck_l, head_r = 0.6, 1.2, 0.2, 1.4, 0.8
+    dend_r, dend_y = 0.5, 1.2
+    body = Manifold.sphere(5.0, 96)
+    body += Manifold.cylinder(foot_h + 0.5, foot_r, foot_r, 48).translate([0, 0, 4.5])
+    body += Manifold.cylinder(neck_l + 0.5 + head_r * 0.5, neck_r, neck_r, 24).translate([0, 0, 5 + foot_h - 0.5])
+    head_z = 5 + foot_h + neck_l + head_r * 0.8
+    body += Manifold.sphere(head_r, 48).translate([0, 0, head_z])
+    body += Manifold.cylinder(17.0, dend_r, dend_r, 32).translate([0, dend_y, 3.0])
+    body += Manifold.cylinder(40.0, 1.5, 1.5, 48).translate([0, 0, -44.0])  # a long dendrite below
+    m = body.refine_to_length(0.25).to_mesh()
+    mesh = trimesh.Trimesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts), process=True)
+    assert mesh.is_watertight and len(mesh.split(only_watertight=False)) == 1
+    c = mesh.triangles_center
+    seg = np.zeros(len(c), dtype=np.int64)
+    rho_d = np.hypot(c[:, 0], c[:, 1] - dend_y)
+    rho_s = np.hypot(c[:, 0], c[:, 1])
+    seg[(np.abs(rho_d - dend_r) < 0.02) & (c[:, 2] > 4.0)] = 1  # dendrite wall
+    seg[(c[:, 2] < -4.0) & (rho_s < 1.52)] = 4  # long dendrite below
+    seg[(c[:, 2] > 20.0 - 0.01)] = 1  # dendrite top cap
+    seg[(rho_s < foot_r + 0.02) & (c[:, 2] > 4.9) & (c[:, 2] <= 5 + foot_h) & (seg == 0)] = 2  # foot
+    seg[(c[:, 2] > 5 + foot_h) & (rho_s < head_r + 0.05) & (seg == 0)] = 3  # neck + head
+    return mesh, seg
+
+
+def test_merged_spine_attaches_through_its_base_not_an_incidental_touch():
+    """F-2: the footed soma spine (foot + neck + head) whose head touches a dendrite is one
+    spine with parent soma; the head-dendrite loop is a contact."""
+    from neuromesh.partition.merge import build_part_graph
+    from neuromesh.partition.topology import twin_halfedges
+
+    mesh, seg = _footed_spine_touching_a_dendrite()
+    f = np.asarray(mesh.faces, dtype=np.int64)
+    v = np.asarray(mesh.vertices)
+    g = build_part_graph(v, f, twin_halfedges(f, len(v)), seg, 0, np.full(len(f), 0.5), mesh.area_faces,
+                         min_faces=10)
+    assert Counter(g.kinds) == {"soma": 1, "dendrite": 2, "spine": 1}
+    spine = g.kinds.index("spine")
+    dend = int(np.bincount(g.labels[seg == 1]).argmax())
+    assert (g.labels[np.isin(seg, [2, 3])] == spine).mean() > 0.97  # foot + neck + head
+    assert g.parent[spine] == 0
+    con = [s for s in g.junctions if s.kind == "contact"]
+    assert any({s.parent, s.child} == {dend, spine} for s in con)
+
+
+def test_d16_keeps_spines_with_a_tunnel():
+    """F-3: with a threshold above every spine, the plain spine joins its dendrite but the
+    handle spine (two necks, a tunnel) is kept, so no tunnel moves into the dendrite."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition import partition_mesh
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
+    r = partition_mesh(syn.mesh, cut_mode="edge", spine_min_area_fraction=0.05)
+    assert r.checks.ok, r.checks.failures
+    assert r.checks.no_tunnel_moved
+    assert Counter(p.label for p in r.parts)["spine"] == 1
+    kept = [c for c in r.log["spine_merges"] if c["kind"] == "spine_below_min_area_kept"]
+    assert len(kept) == 1 and "loops" in kept[0]["reason"]
+    assert r.checks.contacts == 1
+
+
+def test_tunnel_check_fails_when_d16_merges_a_handle_spine(monkeypatch):
+    """The check behind F-3 fails on the reviewer's repro when the skip is switched off."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition import merge as M
+    from neuromesh.partition import partition_mesh
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    def merge_all(self, loops, kinds):  # PR #2 head: merge through the smallest loop, no skips
+        area = np.bincount(self.labels, weights=self.face_areas, minlength=len(kinds))
+        limit = self.rule.spine_min_area_fraction * float(self.face_areas.sum())
+        best = {}
+        for part, loop, nb in loops:
+            if kinds[part] == M.SPINE and area[part] < limit:
+                a = M._loop_area(self.vertices, loop.vertices)
+                if part not in best or a < best[part][0]:
+                    best[part] = (a, int(nb[0]))
+        for part, (_, target) in sorted(best.items()):
+            self.small_spine_faces[self.labels == part] = True
+            self.merge(part, target, "spine_below_min_area")
+        return bool(best)
+
+    monkeypatch.setattr(M._Regularizer, "merge_small_spines", merge_all)
+    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
+    r = partition_mesh(syn.mesh, cut_mode="edge", spine_min_area_fraction=0.05)
+    assert not r.checks.no_tunnel_moved and not r.checks.ok
+    assert any("tunnel" in f for f in r.checks.failures)
+
+
+def test_patch_genus():
+    import trimesh
+
+    from neuromesh.partition.merge import patch_genus
+
+    assert patch_genus(trimesh.creation.icosphere(2).faces) == 0
+    assert patch_genus(trimesh.creation.torus(2, 0.5).faces) == 1
+    sphere = trimesh.creation.icosphere(2)
+    assert patch_genus(sphere.faces[sphere.triangles_center[:, 2] > 0]) == 0  # a disk
+    # faces in an order where the face of edge row k is not k // 3 (regression)
+    rng = np.random.default_rng(1)
+    assert patch_genus(sphere.faces[rng.permutation(len(sphere.faces))]) == 0
+    two = np.vstack([sphere.faces, sphere.faces + len(sphere.vertices)])
+    assert patch_genus(two) == 0  # two spheres

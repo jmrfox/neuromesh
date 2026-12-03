@@ -115,6 +115,7 @@ class PartitionResult:
     log: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
+    tunnels_moved: list[str] = field(default_factory=list)  # D-16 merges that put a tunnel in a soma/dendrite part
 
     def run_checks(self) -> CheckReport:
         self.checks = check_partition(
@@ -124,6 +125,9 @@ class PartitionResult:
             self.input_volume,
             labels=[p.label for p in self.parts],
         )
+        if self.tunnels_moved:
+            self.checks.no_tunnel_moved = False
+            self.checks.failures += self.tunnels_moved
         self.checks.warnings = [_warning_text(w) for w in self.mixed_part_warnings]
         return self.checks
 
@@ -295,6 +299,7 @@ def partition_mesh(
         key = "spine_merges" if case["kind"].startswith("spine_") else "handle_cases"
         log.setdefault(key, []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    tunnels_moved = _tunnels_moved(faces, tree)
     done()
 
     done = stage("cut")
@@ -342,11 +347,31 @@ def partition_mesh(
     done()
 
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
-                             log=log, timings=timings, mixed_part_warnings=mixed)
+                             log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved)
     done = stage("checks")
     result.run_checks()
     done()
     return result
+
+
+def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
+    """Tunnels occur only in spines: a soma/dendrite part must not gain genus from the
+    spines D-16 merged into it.  Compares the genus of each such part's surface patch
+    with and without the merged-in faces.  (The input's own tunnels stay where they are:
+    on real meshes the soma and dendrite patches already have genus > 0.)"""
+    mask = tree.small_spine_faces
+    out = []
+    if mask is None or not mask.any():
+        return out
+    for p in np.unique(tree.labels[mask]).tolist():
+        if tree.kinds[p] == M.SPINE:
+            continue
+        sel = tree.labels == p
+        g_all = M.patch_genus(faces[sel])
+        g_own = M.patch_genus(faces[sel & ~mask])
+        if g_all > g_own:
+            out.append(f"D-16 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
+    return out
 
 
 def _spine_rule_text(opts: PartitionOptions, reg) -> str:

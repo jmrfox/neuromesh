@@ -23,6 +23,9 @@ class CheckReport:
     contacts: int = 0  # contact junctions (extra loops of handles; not part of the tree)
     plane_x_on_cap: bool = True  # plane junctions: X in the cap plane and inside the cap
     spines_separate: bool = True  # D-15: no junction (attachment or contact) joins two spine parts
+    # D-16 merges added no tunnel to a soma/dendrite part (set by the pipeline; not
+    # checkable from saved files, which don't record merges)
+    no_tunnel_moved: bool = True
     failures: list[str] = field(default_factory=list)
     # possible mixed parts (D-13): reported, never a failure; see neuromesh.partition.mixed
     warnings: list[str] = field(default_factory=list)
@@ -32,6 +35,7 @@ class CheckReport:
         return (
             self.r3_closed and self.r3_single_piece and self.r4_shared_caps and self.r5_junction_records
             and self.r6_ok and self.r7_tree and self.plane_x_on_cap and self.spines_separate
+            and self.no_tunnel_moved
         )
 
     def summary(self) -> str:
@@ -40,7 +44,7 @@ class CheckReport:
             f"R4 shared_caps={self.r4_shared_caps}; R5 records={self.r5_junction_records} "
             f"plane_X_on_cap={self.plane_x_on_cap}; R6 volume_error={self.r6_volume_error:.3e} "
             f"ok={self.r6_ok}; R7 attachment_tree={self.r7_tree} (contacts {self.contacts}); "
-            f"spines_separate={self.spines_separate}"
+            f"spines_separate={self.spines_separate} no_tunnel_moved={self.no_tunnel_moved}"
         )
 
 
