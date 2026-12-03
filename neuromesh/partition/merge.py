@@ -706,11 +706,17 @@ class _Regularizer:
             c = pts.mean(axis=0)
             surf = _tet_volume(V[F[self.labels == part]] - c)
             vols = []
-            for fan in (False, True):
-                tri = triangulate_loop(pts, force_fan=fan)
-                cap_pts = pts if tri.center is None else np.vstack([pts, tri.center[None, :]])
-                # the loop runs in this part's direction; its cap faces the other way
-                vols.append(surf + _tet_volume(cap_pts[tri.triangles[:, ::-1]] - c))
+            # make_cap triangulates the loop in the neighbour's (parent's) direction;
+            # earcut on a far-from-planar loop gives different caps per direction,
+            # so try both directions and the fan fallback.
+            for reverse in (True, False):
+                lp = pts[::-1] if reverse else pts
+                for fan in (False, True):
+                    tri = triangulate_loop(lp, force_fan=fan)
+                    cap_pts = lp if tri.center is None else np.vstack([lp, tri.center[None, :]])
+                    tris = cap_pts[tri.triangles]
+                    # this part's cap runs against its own boundary direction
+                    vols.append(surf + _tet_volume((tris if reverse else tris[:, ::-1]) - c))
             if min(vols) > 0:
                 continue
             self._case("dent_merged", part, nb)
