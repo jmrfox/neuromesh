@@ -327,7 +327,7 @@ def partition_mesh(
     edge_vol = getattr(state, "edge_volumes", None)
     mixed = detect_mixed_parts(state.vertices, state.faces, state.labels, face_sdf, tree.kinds, attach,
                                np.stack([vertices.min(0), vertices.max(0)]), edge_volumes=edge_vol,
-                               volumes={p.id: p.volume for p in parts} if edge_vol else None)
+                               volumes=getattr(state, "plane_volumes", None))
     log["mixed_part_rules"] = dict(_count(w["signal"] for w in mixed))
     done()
 
@@ -354,6 +354,7 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> 
         volumes = _closed_part_volumes(state, specs, len(tree.kinds))
         reference = dict(volumes)  # edge-mode volumes: plane cuts may change each by at most 25% in total
         state.edge_volumes = reference
+        state.plane_volumes = volumes  # updated by each plane cut (same fan-cap measure as the reference)
         for jid, spec in enumerate(specs):
             # Earlier cuts never move this loop: a cut touching another part's
             # vertices, or another loop of its own pair, is rejected.

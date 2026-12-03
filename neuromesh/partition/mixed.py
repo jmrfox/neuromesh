@@ -17,8 +17,9 @@ pattern or position doesn't fit their label.  Signals:
   and has no thin neck (no SDF split at ``NECK_RATIO`` or more): likely the
   end cap of a dendrite cut off at the field of view.
 - ``plane_volume_change``: in plane mode, a part whose volume differs from its
-  edge-mode volume by more than ``VOLUME_CHANGE``: the plane cut moved a lot
-  of surface between the two parts (the cut is limited to 25%).
+  edge-mode volume by more than ``VOLUME_CHANGE``: the plane cuts moved a lot
+  of surface between parts (each part is limited to 25%).  Both volumes close
+  the part with fan caps on its loops, so they compare like with like.
 """
 
 from __future__ import annotations

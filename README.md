@@ -30,7 +30,8 @@ The flags keep the C++ names and defaults (`--rays`, `--cone-angle`, `--no-postp
 `--min-faces`, `--min-spine-faces`, `--bridge-max-faces`, `--spine-sdf-percentile`, `--max-passes`, `--soma-id`,
 `--allow-open`). `--sdf-file` / `--seg-file` read the C++ sidecar formats, so you can reuse SDF values or a
 segmentation from either implementation. `--write-sdf` saves ours. Run `neuromesh-partition --help` for the rest.
-The exit code is 0 when every check passes, 1 if a check fails, and 2 for unusable input.
+The exit code is 0 when every check passes, 1 if a check fails, and 2 for unusable input (including a missing or
+unreadable file).
 
 ## Python
 
@@ -50,8 +51,14 @@ result.save("out/")
 | `parts/part_NNN_<label>.obj` | one closed, watertight mesh per part; part 0 is the soma |
 | `parts.json` | per part: id, label, file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
 | `junctions.json` | one record per cut (below) |
-| `segment.seg` | part id per input face (C++ `.seg` sidecar format) |
-| `partition_log.txt` | parameters, counts, merges by rule, handle cases, fallbacks, timings, check results |
+| `segment.seg` | part id per input face (C++ `.seg` sidecar format); see below for faces a plane cut splits |
+| `partition_log.txt` | parameters, counts, merges by rule, handle cases, fallbacks, timings, check results, mixed-part warnings |
+
+**Split faces in `segment.seg`.** A plane cut splits the input triangles it crosses, so one input face can lie in
+two parts. Such a face goes to the part holding most of its area (ties: the lower part id). If that leaves a part
+with no face at all (it is made only of pieces of split faces, e.g. a short spine cut flat), the part takes the
+input face where it holds the largest share, from a part that keeps at least one face. So every part has at least
+one face in the file.
 
 Junction record:
 
@@ -93,8 +100,17 @@ merging a spine into its neighbour:
 
 - **soma**: the segment with the largest area × median SDF (`--soma-rule faces` gives the C++ largest face count).
 - **spine**: thin (median SDF below the `--spine-sdf-percentile` of part medians), small (at most
-  `--spine-max-area-fraction`, default 2.5%, of the cell's surface) and at least `--min-spine-faces` faces.
+  `--spine-max-area-fraction`, default 2.5%, of the cell's surface), at least `--min-spine-faces` faces, and
+  short: its extent along its principal axis is at most `--spine-max-length` soma radii (default 1.5; the soma
+  radius is sqrt(soma area / 4π); 0 turns the limit off).
 - **dendrite**: everything else. Long thin processes and dendrite pieces cut at the field-of-view edge are dendrite.
+
+**Mixed-part warnings (D-13).** Without labelled ground truth a mixed part can't be ruled out, so the result lists
+suspicious parts as warnings (`CheckReport.warnings`, `mixed_part_warnings` in the log). They are never check
+failures and change nothing. Signals: a dendrite with a thin region (≥ 10% of its area, ≥ 4× thinner in SDF than
+the rest: a spine absorbed?), a spine with ≥ 25% of its area as thick as 0.75× its parent's median SDF, a spine
+without a thin neck that reaches the mesh bounding box (a cut-off dendrite end?), and in plane mode a part whose
+volume moved more than 15% against edge mode. See `neuromesh/partition/mixed.py`.
 
 The defaults lean toward more, anatomically pure parts (D-8): one dendrite may come out as a chain of several
 dendrite parts, but a part never mixes soma, dendrite and spine surface. Small thick leaves on the soma are not
@@ -119,27 +135,36 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
    - **plane** (default): for each junction, fit a plane to the boundary loop, slide it along its normal if needed
      (up to 1.5 loop radii into the child), trace its cross-section near the loop and move the boundary onto that
      flat curve, splitting the triangles it crosses. The surface itself does not change.
-   - The cut falls back to **edge** mode for that junction (with `fallback_reason` in the log) if the
-     cross-section is not one simple closed curve that separates parent from child, would reach a third part or
-     another loop, or would make a part's volume non-positive.
+   - Each offset is rejected, and the next tried, if the cross-section is not one simple closed curve that
+     separates parent from child, would reach a third part or another loop, would make a part's volume
+     non-positive, **would move either part's volume more than 25% from its edge-mode volume**, or **would give a
+     flat cap under 1/4 of the old loop's area** (both mean the plane slid up into a spine head or along a part).
+     After the last offset the junction falls back to **edge** mode, with the reasons in `fallback_reason`.
+   - Crossing points that land within 1e-3 mean edge of a vertex snap onto it, and the new boundary is traced
+     before anything changes: it must be exactly the flat loop, one simple cycle.
    - **edge**: the cap is the triangulated boundary loop as it is.
    - In both modes each loop is triangulated once (earcut on the loop's plane, or a centroid fan if the
      projection is not simple). The parent gets the triangles facing into the child, and the child gets them
      reversed.
 6. **Checks (R3–R7)** run on every result and on saved files (`check_output_dir`):
-   - R3: every part is watertight, winding-consistent and one piece.
-   - R4: each cap is identical in both parts and faces opposite ways.
+   - R3: every part is watertight, winding-consistent and one piece, also after welding vertices with identical
+     coordinates (what most mesh readers do), so a loop that touches itself fails.
+   - R4: each cap is identical in both parts, faces opposite ways, and its boundary is one simple loop when welded.
    - R5: the junction records are complete.
    - R6: the part volumes sum to the input volume within 0.5%. Shared caps cancel, so in practice the error is
      about 1e-16.
-   - R7: the attachments form a tree rooted at the soma.
+   - R7: the attachments form a tree rooted at the soma, and each one's first part is the one nearer the soma.
 
 ## Tests
 
 ```sh
 uv run pytest                  # synthetic neuron (manifold3d), both cut modes, handle spine, CLI, I/O, geometry
-uv run pytest -m "not slow"    # skip the C++ parity test (it skips itself without ../neuromesh-cgal/data/output)
+uv run pytest -m "not slow"    # skip the C++ parity test
 ```
 
+The parity test compares with the C++ outputs in `$NEUROMESH_CGAL_OUTPUT`, by default
+`../neuromesh-cgal/data/output` next to this repository, and skips itself when that folder is missing.
+
 `neuromesh.partition.synthetic.make_synthetic_neuron()` builds a neuron with known anatomy (soma, two dendrites,
-spines with necks, optional handle spines) for tests and demos.
+spines with necks, optional handle spines) for tests and demos. Variants of it (a spine 0.3 from the soma, two spines with touching heads) are tests of the
+plane-cut limits and the mixed-part warnings.
