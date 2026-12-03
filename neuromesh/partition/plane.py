@@ -91,16 +91,24 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
     F = state.faces
     L = state.labels
 
-    # ---- local neighbourhood --------------------------------------------------
-    cent = V[F].mean(axis=1)
-    dist = np.linalg.norm(cent - c, axis=1)
-    edge_len = np.linalg.norm(V[F[:, 1]] - V[F[:, 0]], axis=1)
-    near_r = rho + 4.0 * float(edge_len[dist < rho].max(initial=0.0)) + 1e-12
-    near = np.flatnonzero(dist < near_r)
-    in_pc = (L[near] == parent) | (L[near] == child)
-    band_faces = near[in_pc & (dist[near] < rho)]
+    # ---- local neighbourhood: a thin slab around the plane ---------------------
+    # The boundary only moves between the old loop and the plane's cross-section,
+    # so the band is the parent/child faces within the loop's own distance from
+    # the plane (plus a margin) and within ``rho`` of the centre.  Everything
+    # outside must already lie on its own side; ``try_cycle`` checks that.
+    mean_edge = float(np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1).mean())
+    s_v = (V - c) @ n
+    h = float(np.abs(s_v[lv]).max()) + 2.0 * mean_edge
+    in_v = (np.abs(s_v) <= h) & (np.linalg.norm(V - c, axis=1) < rho)
+    cand = np.flatnonzero(in_v[F].any(axis=1))
+    cs = s_v[F[cand]].mean(axis=1)
+    cd = np.linalg.norm(V[F[cand]].mean(axis=1) - c, axis=1)
+    band_faces = cand[((L[cand] == parent) | (L[cand] == child)) & (np.abs(cs) <= h) & (cd < rho)]
     if len(band_faces) == 0:
         raise PlaneCutRejected("no faces near the loop")
+    ring_v = np.zeros(len(V), dtype=bool)
+    ring_v[F[band_faces]] = True
+    near = np.flatnonzero(ring_v[F].any(axis=1))  # band + every face touching it
     nf = F[near]
     # local edge -> faces map over the near set
     he_src = nf.reshape(-1)
@@ -117,8 +125,7 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
 
     # ---- signed distances, snapped ---------------------------------------------
     bverts = np.unique(F[band_faces])
-    s_all = (V[bverts] - c) @ n
-    mean_edge = float(edge_len[band_faces].mean())
+    s_all = s_v[bverts]
     tol = 1e-5 * mean_edge
     s_all = np.where(np.abs(s_all) < tol, 0.0, s_all)
     sval = dict(zip(bverts.tolist(), s_all.tolist()))

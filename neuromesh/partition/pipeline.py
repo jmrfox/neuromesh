@@ -317,7 +317,6 @@ def partition_mesh(
 
 
 def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> list[Junction]:
-    from .cut import junction_loop
     from .plane import PlaneCutRejected, plane_cut
 
     specs = tree.junctions
@@ -327,9 +326,11 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> 
     if opts.cut_mode == "plane":
         volumes = _closed_part_volumes(state, specs, len(tree.kinds))
         for jid, spec in enumerate(specs):
+            # Earlier cuts never move this loop: a cut touching another part's
+            # vertices, or another loop of its own pair, is rejected.
             try:
-                cur = junction_loop(state, spec.parent, spec.child, loops[jid]).vertices
-                res = plane_cut(state, spec.parent, spec.child, cur, band=opts.plane_band, part_volumes=volumes)
+                res = plane_cut(state, spec.parent, spec.child, loops[jid], band=opts.plane_band,
+                                part_volumes=volumes)
             except (PlaneCutRejected, RuntimeError) as exc:
                 reasons[jid] = str(exc)
                 continue
