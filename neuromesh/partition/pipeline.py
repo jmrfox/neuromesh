@@ -326,12 +326,13 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> 
     normals: dict[int, np.ndarray] = {}
     if opts.cut_mode == "plane":
         volumes = _closed_part_volumes(state, specs, len(tree.kinds))
+        reference = dict(volumes)  # edge-mode volumes: plane cuts may change each by at most 25% in total
         for jid, spec in enumerate(specs):
             # Earlier cuts never move this loop: a cut touching another part's
             # vertices, or another loop of its own pair, is rejected.
             try:
                 res = plane_cut(state, spec.parent, spec.child, loops[jid], band=opts.plane_band,
-                                part_volumes=volumes)
+                                part_volumes=volumes, reference_volumes=reference)
             except (PlaneCutRejected, RuntimeError) as exc:
                 reasons[jid] = str(exc)
                 continue
@@ -378,12 +379,37 @@ def _face_areas(v, f):
 
 
 def _labels_on_input(state: MeshState, n_input: int) -> np.ndarray:
-    """Part id per input face; a face split by a plane cut takes the part with more of its area."""
+    """Part id per input face (for ``segment.seg``).
+
+    A face split by a plane cut goes to the part holding most of its area.  A part
+    left with no whole input face this way (all its faces are pieces of split
+    faces, e.g. a short spine cut flat) then claims the input face where it holds
+    the largest share, so every part keeps at least one face in the file.
+    """
     area = _face_areas(state.vertices, state.faces)
+    n_parts = int(state.labels.max()) + 1
+    # area of each (input face, part) pair
+    key = state.origin.astype(np.int64) * n_parts + state.labels
+    uk, inv = np.unique(key, return_inverse=True)
+    pa = np.bincount(inv, weights=area)
+    face, part = uk // n_parts, uk % n_parts
+    tot = np.bincount(face, weights=pa, minlength=n_input)
+    share = pa / np.maximum(tot[face], 1e-300)
+    # per input face: the part with the largest share (ties: lower part id)
+    order = np.lexsort((-part, share, face))  # last per face = largest share, lowest id
+    last = np.ones(len(order), dtype=bool)
+    last[:-1] = face[order][1:] != face[order][:-1]
     out = np.full(n_input, -1, dtype=np.int64)
-    best = np.full(n_input, -1.0)
-    order = np.argsort(area)  # larger pieces written last win
-    o = state.origin[order]
-    out[o] = state.labels[order]
-    best[o] = area[order]
+    out[face[order][last]] = part[order][last]
+    counts = np.bincount(out[out >= 0], minlength=n_parts)
+    for p in np.flatnonzero(counts == 0):
+        cand = np.flatnonzero(part == p)
+        for k in cand[np.argsort(-share[cand], kind="stable")]:
+            owner = out[face[k]]
+            if owner < 0 or counts[owner] > 1:
+                if owner >= 0:
+                    counts[owner] -= 1
+                out[face[k]] = p
+                counts[p] += 1
+                break
     return out

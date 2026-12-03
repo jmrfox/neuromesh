@@ -1,10 +1,13 @@
+import os
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data"
-CGAL_OUTPUT = Path("C:/Users/MainUser/Documents/Repos/neuromesh-cgal/data/output")
+# C++ reference outputs for the parity test: $NEUROMESH_CGAL_OUTPUT, else ../neuromesh-cgal/data/output
+# next to this repository.  The test skips when the folder is missing.
+CGAL_OUTPUT = Path(os.environ.get("NEUROMESH_CGAL_OUTPUT", REPO.parent / "neuromesh-cgal" / "data" / "output"))
 
 
 @pytest.fixture(scope="session")

@@ -199,8 +199,15 @@ def validate_mesh(
 
 
 def load_mesh(path: str | os.PathLike, *, repair: bool = False, keep_largest: bool = False):
-    """Read any mesh trimesh can read and validate it (see ``validate_mesh``)."""
-    loaded = trimesh.load(str(path), force="mesh", process=False)
+    """Read any mesh trimesh can read and validate it (see ``validate_mesh``).
+
+    A missing or unreadable file raises ``InputMeshError``."""
+    if not os.path.isfile(path):
+        raise InputMeshError(f"{path}: file not found")
+    try:
+        loaded = trimesh.load(str(path), force="mesh", process=False)
+    except Exception as exc:  # trimesh raises many kinds for unreadable files
+        raise InputMeshError(f"{path}: could not read a mesh ({type(exc).__name__}: {exc})") from exc
     if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
         raise InputMeshError(f"{path}: no triangle mesh found")
     return validate_mesh(loaded, repair=repair, keep_largest=keep_largest, source=str(path))

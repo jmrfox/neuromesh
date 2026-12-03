@@ -58,10 +58,14 @@ def _fan_volume(pts: np.ndarray) -> float:
 
 
 DEFAULT_OFFSETS = (0.0, 0.25, 0.5, 1.0, 1.5, -0.25, -0.5)
+SNAP = 1e-3  # snap distance, in mean loop edge lengths
+MAX_VOLUME_CHANGE = 0.25  # a plane cut may change either part's volume by at most 25% ...
+MIN_CAP_AREA_RATIO = 0.25  # ... and may not shrink the cap below 1/4 of the old loop's area
 
 
 def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: float = 2.0,
-              part_volumes: dict | None = None, offsets=DEFAULT_OFFSETS) -> PlaneCutResult:
+              part_volumes: dict | None = None, offsets=DEFAULT_OFFSETS,
+              reference_volumes: dict | None = None) -> PlaneCutResult:
     """Apply a plane cut to ``state`` in place, or raise ``PlaneCutRejected``.
 
     ``loop_vertices`` are the current loop's vertex ids in the parent's direction.
@@ -69,6 +73,14 @@ def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: f
     is slid along its normal by ``offsets`` (in loop radii; positive = into the
     child, e.g. up a spine neck).  ``part_volumes`` (optional) maps part ->
     current closed volume and is updated when the cut is applied.
+
+    Locality guards (need ``part_volumes``): a cut is rejected if either part's
+    volume would end up more than ``MAX_VOLUME_CHANGE`` away from its reference
+    volume (``reference_volumes``, default: the volumes before this cut; the
+    pipeline passes the edge-mode volumes, so the limit holds over all of a
+    part's cuts), or if the flat cap's area is below ``MIN_CAP_AREA_RATIO`` of
+    the old loop's area.  Both catch a plane that slid up a spine towards its
+    tip.  A rejected offset makes the next one be tried.
     """
     V = state.vertices
     lv = np.asarray(loop_vertices, dtype=np.int64)
@@ -80,13 +92,14 @@ def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: f
     for off in offsets:
         c = fit.centroid + off * radius * fit.normal
         try:
-            return _cut_at(state, parent, child, lv, pts, c, fit.normal, band * radius, part_volumes)
+            return _cut_at(state, parent, child, lv, pts, c, fit.normal, band * radius, part_volumes,
+                           reference_volumes)
         except PlaneCutRejected as exc:
             reasons.append(str(exc))
     raise PlaneCutRejected(reasons[0] if len(set(reasons)) == 1 else "; ".join(dict.fromkeys(reasons)))
 
 
-def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutResult:
+def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes, reference_volumes=None) -> PlaneCutResult:
     V = state.vertices
     F = state.faces
     L = state.labels
@@ -126,9 +139,25 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
     # ---- signed distances, snapped ---------------------------------------------
     bverts = np.unique(F[band_faces])
     s_all = s_v[bverts]
-    tol = 1e-5 * mean_edge
+    tol = SNAP * mean_edge
     s_all = np.where(np.abs(s_all) < tol, 0.0, s_all)
     sval = dict(zip(bverts.tolist(), s_all.tolist()))
+    # A crossing point that would land within ``tol`` of an edge endpoint snaps that
+    # endpoint onto the plane instead: otherwise the new vertex nearly coincides
+    # with the old one and the loop can (numerically) touch itself.
+    bf = F[band_faces]
+    eu = bf.reshape(-1)
+    ew = bf[:, [1, 2, 0]].reshape(-1)
+    su = np.array([sval[x] for x in eu.tolist()])
+    sw = np.array([sval[x] for x in ew.tolist()])
+    cross = su * sw < 0
+    if cross.any():
+        t = su[cross] / (su[cross] - sw[cross])
+        length = np.linalg.norm(V[ew[cross]] - V[eu[cross]], axis=1)
+        for x in eu[cross][t * length < tol].tolist():
+            sval[x] = 0.0
+        for x in ew[cross][(1.0 - t) * length < tol].tolist():
+            sval[x] = 0.0
 
     def sg(v):
         x = sval[v]
@@ -363,6 +392,14 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
     p2 = np.stack([(cyc_pts - c) @ u_, (cyc_pts - c) @ w_], axis=1)
     if not polygon_is_simple_2d(p2):
         raise PlaneCutRejected("the cross-section is not a simple polygon")
+    old_area = 0.5 * float(np.linalg.norm(newell_normal(pts)))
+    new_area = 0.5 * float(np.linalg.norm(newell_normal(cyc_pts)))
+    if old_area > 0 and new_area < MIN_CAP_AREA_RATIO * old_area:
+        raise PlaneCutRejected(
+            f"the flat cap would be {new_area / old_area:.0%} of the old loop's area (limit "
+            f"{MIN_CAP_AREA_RATIO:.0%}): the plane slid too far into a part")
+    if len(np.unique(np.round(cyc_pts, 12), axis=0)) != len(cyc_pts):
+        raise PlaneCutRejected("the new loop would touch itself (two loop points coincide)")
     new_ids = {}
     new_pts = []
     for x in order:
@@ -419,10 +456,32 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
         vp = part_volumes[parent] - dv_child
         if vc <= 0 or vp <= 0:
             raise PlaneCutRejected("volume check failed")
-        part_volumes[child], part_volumes[parent] = vc, vp
+        ref = reference_volumes if reference_volumes is not None else part_volumes
+        for part, new in ((child, vc), (parent, vp)):
+            base = ref.get(part, 0.0)
+            if base > 0 and abs(new - base) > MAX_VOLUME_CHANGE * base:
+                who = "child" if part == child else "parent"
+                raise PlaneCutRejected(
+                    f"the plane cut would change the {who}'s volume by {(new - base) / base:+.0%} "
+                    f"(limit {MAX_VOLUME_CHANGE:.0%})")
 
+    _check_new_boundary(F, L, near, cyc_faces, relabel, new_faces, new_labels, parent, child, loop_ids, lv,
+                        band_faces)
+    # Snapped loop vertices are moved onto the plane, so the cap is exactly flat.
+    # They move by less than SNAP mean edges; one shared with a third part is not
+    # moved (it could bend that part's earlier flat cap), so the cut is rejected.
+    snapped = [x[1] for x in order if x[0] == "v" and s_v[x[1]] != 0.0]
+    if snapped:
+        third_v = set(np.unique(F[near[(L[near] != parent) & (L[near] != child)]]).tolist())
+        if third_v & set(snapped):
+            raise PlaneCutRejected("a snapped loop vertex is shared with another part")
+    if part_volumes is not None:
+        part_volumes[child], part_volumes[parent] = vc, vp
     moved = sum(1 for f, lab in relabel.items() if lab != L[f])
     # ---- commit ----------------------------------------------------------------------------
+    if snapped:
+        sn = np.asarray(snapped, dtype=np.int64)
+        state.vertices[sn] -= np.outer((state.vertices[sn] - c) @ n, n)
     if new_pts:
         state.add_vertices(np.asarray(new_pts))
     for f, lab in relabel.items():
@@ -436,6 +495,50 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes) -> PlaneCutR
     state.invalidate()
     return PlaneCutResult(normal=n, loop_vertices=loop_ids, faces_split=len(cyc_faces),
                           faces_relabelled=moved)
+
+
+def _check_new_boundary(F, L, near, cyc_faces, relabel, new_faces, new_labels, parent, child, loop_ids, lv,
+                        band_faces):
+    """Before committing: after the cut, the parent/child boundary near the cut must
+    be exactly the new loop, as one simple cycle (S-3).  Faces outside ``near``
+    keep their labels, so the old loop must lie on band faces for this to hold."""
+    band_v = set(np.unique(F[band_faces]).tolist())
+    if not set(lv.tolist()) <= band_v:
+        raise PlaneCutRejected("the old loop leaves the band")
+    faces, labels = [], []
+    for f in near.tolist():
+        if f in cyc_faces:
+            continue
+        faces.append(F[f])
+        labels.append(relabel.get(f, L[f]))
+    faces.extend(new_faces)
+    labels.extend(new_labels)
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    labels = np.asarray(labels)
+    src = faces.reshape(-1)
+    tgt = faces[:, [1, 2, 0]].reshape(-1)
+    lab = np.repeat(labels, 3)
+    owner = {}
+    for a, b, l_ in zip(src.tolist(), tgt.tolist(), lab.tolist()):
+        owner[(a, b)] = l_
+    succ = {}
+    for (a, b), l_ in owner.items():
+        if l_ == parent and owner.get((b, a)) == child:
+            if a in succ:
+                raise PlaneCutRejected("the new boundary would pinch (a vertex used twice)")
+            succ[a] = b
+    want = set(loop_ids.tolist())
+    if set(succ) != want:
+        raise PlaneCutRejected("the new boundary is not just the flat loop")
+    start = int(loop_ids[0])
+    x, steps = start, 0
+    while True:
+        x = succ[x]
+        steps += 1
+        if x == start or steps > len(succ):
+            break
+    if steps != len(succ):
+        raise PlaneCutRejected("the new boundary splits into several loops")
 
 
 def _parent_direction(V, loop_ids, n):

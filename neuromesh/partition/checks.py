@@ -45,14 +45,39 @@ def signed_volume(vertices: np.ndarray, faces: np.ndarray) -> float:
     return float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
 
 
+def weld(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Faces re-indexed so vertices at identical coordinates share one index
+    (what most mesh readers do on load)."""
+    _, inv = np.unique(np.asarray(vertices), axis=0, return_inverse=True)
+    return inv.reshape(-1)[np.asarray(faces)]
+
+
+def welded_edge_problems(vertices: np.ndarray, faces: np.ndarray) -> int:
+    """Edges that break watertightness once identical coordinates are welded:
+    directed edges used more than once, or undirected edges not used exactly twice."""
+    f = weld(vertices, faces)
+    d = np.stack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=1).reshape(-1, 2)
+    d = d[d[:, 0] != d[:, 1]]
+    _, dc = np.unique(d, axis=0, return_counts=True)
+    _, uc = np.unique(np.sort(d, axis=1), axis=0, return_counts=True)
+    return int((dc > 1).sum() + (uc != 2).sum())
+
+
 def is_closed_manifold(vertices: np.ndarray, faces: np.ndarray) -> tuple[bool, bool, str]:
-    """(closed & consistently wound & positive volume, single piece, reason)."""
+    """(closed & consistently wound & positive volume, single piece, reason).
+
+    Watertightness is checked twice: on the vertex indices as written, and after
+    welding identical coordinates, so a part with two distinct vertices at one
+    point (a loop touching itself) fails."""
     try:
         twin = twin_halfedges(faces, len(vertices))
     except ValueError as exc:
         return False, False, str(exc)
     if (twin < 0).any():
         return False, False, f"{int((twin < 0).sum())} open edges"
+    bad = welded_edge_problems(vertices, faces)
+    if bad:
+        return False, True, f"not watertight after welding identical coordinates ({bad} bad edges)"
     n, _ = connected_components(face_adjacency_matrix(twin), directed=False)
     vol = signed_volume(vertices, faces)
     if not np.isfinite(vol) or vol <= 0:
@@ -125,6 +150,9 @@ def check_partition(
             rep.r4_shared_caps = False
             rep.failures.append(f"R4 junction {jid}: caps differ between parts {p} and {c}")
             continue
+        if not _cap_boundary_is_simple(tp):
+            rep.r4_shared_caps = False
+            rep.failures.append(f"R4 junction {jid}: cap boundary touches itself (after welding coordinates)")
         # Cap normal (out of the parent) must match the recorded normal.
         cr = np.cross(tp[:, 1] - tp[:, 0], tp[:, 2] - tp[:, 0]).sum(0)
         if np.dot(cr, n) <= 0:
@@ -164,20 +192,40 @@ def check_partition(
         rep.failures.append(f"R7: {len(edges)} attachment junctions for {n_parts} parts")
     adj: dict[int, list[int]] = {i: [] for i in range(n_parts)}
     for a, b in edges:
-        adj[a].append(b)
-        adj[b].append(a)
-    seen = {0}
+        if 0 <= a < n_parts and 0 <= b < n_parts:
+            adj[a].append(b)
+            adj[b].append(a)
+    bfs_parent = {0: -1}
     dq = deque([0])
     while dq:
         x = dq.popleft()
         for y in adj[x]:
-            if y not in seen:
-                seen.add(y)
+            if y not in bfs_parent:
+                bfs_parent[y] = x
                 dq.append(y)
-    if len(seen) != n_parts:
+    if len(bfs_parent) != n_parts:
         rep.r7_tree = False
         rep.failures.append("R7: attachment junctions do not connect every part to the soma")
+    else:
+        # directed: each attachment's parent is the child's neighbour toward the soma
+        for a, b in edges:
+            if bfs_parent.get(b) != a:
+                rep.r7_tree = False
+                rep.failures.append(f"R7: attachment {a}->{b}: {a} is not the part nearer the soma")
     return rep
+
+
+def _cap_boundary_is_simple(tris: np.ndarray) -> bool:
+    """The cap's boundary (edges used once), on welded coordinates, is one simple loop."""
+    v = tris.reshape(-1, 3)
+    f = weld(v, np.arange(len(v)).reshape(-1, 3))
+    d = np.stack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=1).reshape(-1, 2)
+    key, cnt = np.unique(np.sort(d, axis=1), axis=0, return_counts=True)
+    b = key[cnt == 1]
+    if len(b) == 0:
+        return False
+    deg = np.bincount(b.reshape(-1))
+    return bool((deg[deg > 0] == 2).all())
 
 
 def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:

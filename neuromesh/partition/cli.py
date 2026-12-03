@@ -42,7 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     sdf.add_argument("--rays", type=int, default=DEFAULT_RAYS, help="rays cast per face")
     sdf.add_argument("--cone-angle", type=float, default=DEFAULT_CONE_ANGLE, help="ray cone angle in radians")
     sdf.add_argument("--no-postprocess", dest="postprocess", action="store_false",
-                     help="disable SDF post-processing (filling, bilateral smoothing, normalization)")
+                     help="disable SDF post-processing (filling, bilateral smoothing, normalization), "
+                     "which is on unless this flag is given%(default).0s")
     sdf.add_argument("--smoothing-window", type=int, default=None,
                      help="bilateral window in face rings (default: CGAL's sqrt(faces/2000)+1, "
                      "capped at --max-smoothing-window)")
@@ -72,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--spine-max-faces", type=int, default=None, help="optional face-count cap for spines")
     mg.add_argument("--keep-dents", dest="merge_dents", action="store_false",
                     help="keep leaf parts that are flat or concave patches (non-positive closed volume) "
-                    "instead of merging them into their neighbour; such parts fail R3")
+                    "instead of merging them into their neighbour (merging is the default); such parts fail R3%(default).0s")
     mg.add_argument("--leaf-stub-into-soma", action="store_true",
                     help="C++ behaviour: merge small thick leaves into the soma (default: keep them)")
 
@@ -80,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     ct.add_argument("--plane-band", type=float, default=2.0,
                     help="plane cuts may move the boundary within this many loop radii")
     ct.add_argument("--no-cap-check", dest="check_caps", action="store_false",
-                    help="skip counting cap diagonals that pass through the surface")
+                    help="skip counting cap diagonals that pass through the surface (counted by default)%(default).0s")
     return p
 
 

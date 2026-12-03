@@ -60,9 +60,10 @@ class MeshState:
     """Mutable vertices/faces/labels shared by all cuts (plane cuts add vertices)."""
 
     def __init__(self, vertices: np.ndarray, faces: np.ndarray, labels: np.ndarray):
-        self.vertices = np.asarray(vertices, dtype=np.float64)
-        self.faces = np.asarray(faces, dtype=np.int64)
-        self.labels = np.asarray(labels, dtype=np.int64)
+        # own copies: plane cuts move snapped vertices and relabel faces in place
+        self.vertices = np.array(vertices, dtype=np.float64)
+        self.faces = np.array(faces, dtype=np.int64)
+        self.labels = np.array(labels, dtype=np.int64)
         self.origin = np.arange(len(self.faces))  # input face each face came from
         self._twin = None
 
