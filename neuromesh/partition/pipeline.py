@@ -52,6 +52,7 @@ class PartitionOptions:
     spine_max_faces: int | None = None
     spine_max_area_fraction: float = M.DEFAULT_SPINE_MAX_AREA_FRACTION
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
+    merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
     # plane cut
     plane_band: float = 2.0  # search radius around the loop, in loop radii
@@ -261,7 +262,7 @@ def partition_mesh(
                merge_rules=dict(_count(r.rule for r in mr.merges)),
                soma_segment=mr.soma_segment, merge_spine_sdf_threshold=f"{mr.spine_sdf_threshold:.6g}")
     tree = M.build_part_graph(vertices, faces, twin, mr.labels, mr.soma_segment, sdf_values, areas,
-                              rule=opts.kind_rule(), min_faces=opts.min_faces)
+                              rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents)
     reg = tree.report
     log.update(
         regularize_faces_moved=reg.faces_moved,

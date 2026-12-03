@@ -322,7 +322,8 @@ def _compact(labels: np.ndarray, keep_first: int | None = None) -> tuple[np.ndar
 
 
 class _Regularizer:
-    def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule):
+    def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule,
+                 vertices=None, merge_dents=True):
         self.faces = np.asarray(faces, dtype=np.int64)
         self.twin = twin
         self.src, self.tgt = halfedges(self.faces)
@@ -337,6 +338,8 @@ class _Regularizer:
         self.rule = rule
         self.forced_dendrite = np.zeros(len(self.labels), dtype=bool)
         self.forced_spine = np.zeros(len(self.labels), dtype=bool)
+        self.vertices = None if vertices is None else np.asarray(vertices, dtype=np.float64)
+        self.merge_dents = merge_dents and vertices is not None
         self.spine_threshold = 0.0
         self._reported: set = set()
 
@@ -678,6 +681,36 @@ class _Regularizer:
         self.merge(small, big, "dendrite_cycle")
         return True
 
+    def fix_dents(self, loops) -> bool:
+        """A leaf part (one boundary loop) whose closed volume is not positive is a
+        flat or concave patch, not a protrusion: it cannot be a compartment, so it
+        joins its only neighbour (the soma included).  Volume is taken with the apex
+        at the loop centroid, where a fan cap contributes nothing."""
+        if not self.merge_dents:
+            return False
+        per_part = defaultdict(list)
+        for part, loop, nb in loops:
+            per_part[part].append((loop, int(nb[0])))
+        V, F = self.vertices, self.faces
+        did = False
+        touched: set[int] = set()
+        for part, ls in per_part.items():
+            if len(ls) != 1 or part == self.soma:
+                continue
+            loop, nb = ls[0]
+            if part in touched or nb in touched:
+                continue
+            c = V[loop.vertices].mean(axis=0)
+            t = V[F[self.labels == part]] - c
+            vol = float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
+            if vol > 0:
+                continue
+            self._case("dent_merged", part, nb)
+            self.merge(part, nb, "dent")
+            touched.update((part, nb))
+            did = True
+        return did
+
     def run(self, max_iter: int = 200):
         for it in range(max_iter):
             self.report.iterations = it + 1
@@ -691,6 +724,8 @@ class _Regularizer:
             except NonSimpleLoopError:
                 continue
             if self.fix_triples(loops):
+                continue
+            if self.fix_dents(loops):
                 continue
             kinds = self.kinds()
             if self.merge_spine_pieces(kinds):
@@ -772,6 +807,7 @@ def build_part_graph(
     face_areas: np.ndarray,
     rule: KindRule | None = None,
     min_faces: int = DEFAULT_MIN_FACES,
+    merge_dents: bool = True,
 ) -> PartGraph:
     """Regularize part boundaries, label parts and choose attachment/contact junctions (D-9).
 
@@ -786,7 +822,7 @@ def build_part_graph(
     rule = rule or KindRule()
     report = RegularizeReport()
     r = _Regularizer(np.asarray(faces), twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report,
-                     sdf=sdf, face_areas=face_areas, rule=rule)
+                     sdf=sdf, face_areas=face_areas, rule=rule, vertices=vertices, merge_dents=merge_dents)
     lab, soma, kinds, loops = r.run()
     n = len(kinds)
     # Loops per unordered pair, with the owning part's direction.

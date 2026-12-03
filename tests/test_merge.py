@@ -83,3 +83,26 @@ def test_parity_with_cpp_merge_on_cgal_output():
     assert (r.segments_before, r.segments_after, len(r.merges)) == (91, 91, 0)
     assert r.soma_segment == 2
     assert np.isclose(r.spine_sdf_threshold, 0.030455, atol=1e-6)
+
+
+@pytest.mark.parametrize("dimple", [False, True])
+def test_dent_leaf_merges_into_its_neighbour(dimple):
+    """A leaf whose closed volume is not positive (a flat or concave patch) cannot be a
+    compartment and joins its neighbour, even the soma; a bump of the same size stays."""
+    import trimesh
+
+    from neuromesh.partition.merge import build_part_graph
+    from neuromesh.partition.topology import twin_halfedges
+
+    m = trimesh.creation.icosphere(subdivisions=3)
+    v = np.array(m.vertices)
+    f = np.asarray(m.faces, dtype=np.int64)
+    labels = (v[f].mean(axis=1)[:, 2] > 0.8).astype(np.int64)  # top cap = part 1
+    if dimple:
+        top = v[:, 2] > 0.8
+        v[top, 2] = 1.6 - v[top, 2]  # reflect the cap through z = 0.8: a dimple
+    areas = trimesh.Trimesh(v, f, process=False).area_faces
+    sdf = np.full(len(f), 0.5)
+    g = build_part_graph(v, f, twin_halfedges(f, len(v)), labels, 0, sdf, areas, min_faces=10)
+    assert len(g.kinds) == (1 if dimple else 2)
+    assert [r for _, _, r in g.report.merges] == (["dent"] if dimple else [])
