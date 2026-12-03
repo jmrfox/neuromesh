@@ -102,7 +102,8 @@ merging a spine into its neighbour:
 - **spine**: thin (median SDF below the `--spine-sdf-percentile` of part medians), small (at most
   `--spine-max-area-fraction`, default 2.5%, of the cell's surface), at least `--min-spine-faces` faces, and
   short: its extent along its principal axis is at most `--spine-max-length` soma radii (default 1.5; the soma
-  radius is sqrt(soma area / 4π); 0 turns the limit off).
+  radius is sqrt(soma area / 4π); 0 turns the limit off). The soma radius comes from the soma part's own surface, so on a cell
+  whose soma is split into many small pieces the limit gets shorter; set `--spine-max-length` if needed.
 - **dendrite**: everything else. Long thin processes and dendrite pieces cut at the field-of-view edge are dendrite.
 
 **Mixed-part warnings (D-13).** Without labelled ground truth a mixed part can't be ruled out, so the result lists
@@ -138,7 +139,9 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
    - Each offset is rejected, and the next tried, if the cross-section is not one simple closed curve that
      separates parent from child, would reach a third part or another loop, would make a part's volume
      non-positive, **would move either part's volume more than 25% from its edge-mode volume**, or **would give a
-     flat cap under 1/4 of the old loop's area** (both mean the plane slid up into a spine head or along a part).
+     flat cap under 1/4 of the smallest cross-section found at an earlier offset** (both mean the plane slid past a
+     neck toward a tip). The reference is not the old edge loop: on a flared spine foot that loop can be about 5×
+     the neck's section, and the neck is where the cut belongs.
      After the last offset the junction falls back to **edge** mode, with the reasons in `fallback_reason`.
    - Crossing points that land within 1e-3 mean edge of a vertex snap onto it, and the new boundary is traced
      before anything changes: it must be exactly the flat loop, one simple cycle.
