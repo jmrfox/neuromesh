@@ -75,9 +75,11 @@ Junction record:
 
 ### Attachments and contacts (D-9)
 
-Real neuron meshes have tunnels (handles). In this data they occur only in spines: a spine head or neck touching
-its shaft a second time, typically a wrapping artifact. The soma and large processes never have them. A tunnel means
-two parts share more than one boundary loop, or the part graph has a cycle. The partition handles this without
+Real neuron meshes have tunnels (handles). In this cell they occur only in spines: a spine head or neck touching
+its shaft a second time, typically a wrapping artifact. The soma and the dendrites themselves have none
+(`cell_wrapped_simplified_1cc.obj` has genus 127; the soma part has genus 0). Where the partition leaves a tunnel
+inside a dendrite part, that part holds spine tissue (see the `tunnel_in_non_spine` warning below). Between parts,
+a tunnel means two parts share more than one boundary loop, or the part graph has a cycle. The partition handles this without
 merging a spine into its neighbour:
 
 - **Attachment junctions form a tree rooted at the soma (R7).** Every part except the soma has exactly one: its
@@ -126,9 +128,12 @@ spine's base reads as thick as the soma:
   loop (a tunnel or a contact), a handle spine, or one whose own surface has a handle. Each is logged once as
   `spine_below_min_area_kept` with the reason.
 - The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
-  `no_tunnel_moved` fails if the D-16 merges raised the genus of a soma or dendrite part's surface. (An absolute
-  "soma and dendrites have genus 0" check is not possible: the input meshes have tunnels of their own. The
-  simplified mesh has genus 127, and its soma and dendrite surfaces already have genus 1 to 5.)
+  `no_tunnel_moved` fails if the D-16 merges raised the genus of a soma or dendrite part's surface. It compares
+  each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already
+  hold tunnels: on `cell_wrapped_simplified_1cc.obj` they carry 15 in six parts (genus 1, 1, 2, 3, 3 and 5; the soma has none),
+  mostly thin and at spine feet. That is spine tissue left inside dendrites, reported as a `tunnel_in_non_spine`
+  warning (below), not tolerated as normal input. Genus is counted on the part's surface, with pinched vertices
+  (two face fans meeting at one point) split so that a pinch doesn't count as a tunnel.
 - `too_long_for_spine` in the log counts the parts and spine groups that the length limit alone made dendrite.
 
 `--label-rule sdf --spine-min-area-fraction 0` restores the rule of PR #1: a spine is thin (median SDF below the `--spine-sdf-percentile` of
@@ -144,7 +149,9 @@ suspicious parts as warnings (`CheckReport.warnings`, `mixed_part_warnings` in t
 failures and change nothing. Signals: a dendrite with a thin region (≥ 10% of its area, ≥ 4× thinner in SDF than
 the rest: a spine absorbed?), a spine with ≥ 25% of its area as thick as 0.75× its parent's median SDF, a spine
 without a thin neck that reaches the mesh bounding box (a cut-off dendrite end?), and in plane mode a part whose
-volume moved more than 15% against edge mode. See `neuromesh/partition/mixed.py`.
+volume moved more than 15% against edge mode, and a soma or dendrite part with a tunnel (`tunnel_in_non_spine`,
+with the count; tunnels occur only in spines, so it most likely holds spine tissue). `partition_log.txt` gives
+the total as `tunnels_in_non_spine`, a target for later work to bring to 0. See `neuromesh/partition/mixed.py`.
 
 The defaults lean toward more, anatomically pure parts (D-8): one dendrite may come out as a chain of several
 dendrite parts, but a part never mixes soma, dendrite and spine surface. Small thick leaves on the soma are not

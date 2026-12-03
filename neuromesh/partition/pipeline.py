@@ -344,6 +344,7 @@ def partition_mesh(
                                np.stack([vertices.min(0), vertices.max(0)]), edge_volumes=edge_vol,
                                volumes=getattr(state, "plane_volumes", None))
     log["mixed_part_rules"] = dict(_count(w["signal"] for w in mixed))
+    log["tunnels_in_non_spine"] = sum(w.get("tunnels", 0) for w in mixed)
     done()
 
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,

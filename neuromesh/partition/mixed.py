@@ -16,6 +16,12 @@ pattern or position doesn't fit their label.  Signals:
 - ``spine_without_neck_at_bounds``: a spine that reaches the mesh bounding box
   and has no thin neck (no SDF split at ``NECK_RATIO`` or more): likely the
   end cap of a dendrite cut off at the field of view.
+- ``tunnel_in_non_spine``: a soma or dendrite part whose surface has genus > 0.
+  Tunnels occur only in spines, so a tunnel there is most likely spine tissue (a neck
+  or foot fused with the dendrite) inside the part.  On cell_wrapped_simplified_1cc.obj
+  the dendrite parts carry 15, mostly thin and at spine feet; the soma has none.  The
+  count only (no location).  ``tunnels_in_non_spine`` in the log is the total, a
+  target for later work to bring to 0.
 - ``plane_volume_change``: in plane mode, a part whose volume differs from its
   edge-mode volume by more than ``VOLUME_CHANGE``: the plane cuts moved a lot
   of surface between parts (each part is limited to 25%).  Both volumes close
@@ -86,11 +92,19 @@ def detect_mixed_parts(
     tol = BOUNDS_TOLERANCE * float(np.ptp(bounds, axis=0).max())
     out: list[dict] = []
 
-    def flag(i, signal, detail):
-        out.append({"part": int(i), "label": kinds[i], "signal": signal, "detail": detail})
+    def flag(i, signal, detail, **extra):
+        out.append({"part": int(i), "label": kinds[i], "signal": signal, "detail": detail, **extra})
+
+    from .merge import patch_genus
 
     for i, kind in enumerate(kinds):
         fi = faces_of[i]
+        if kind != "spine" and len(fi):
+            g = patch_genus(f[fi])
+            if g > 0:
+                flag(i, "tunnel_in_non_spine",
+                     f"its surface has {g} tunnel(s) (genus {g}); tunnels occur only in spines, so spine "
+                     f"tissue is likely inside it", tunnels=g)
         if len(fi) < MIN_FACES:
             continue
         thin, ratio = _otsu_log(sdf[fi], area[fi])

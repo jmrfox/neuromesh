@@ -349,3 +349,13 @@ def test_patch_genus():
     assert patch_genus(sphere.faces[rng.permutation(len(sphere.faces))]) == 0
     two = np.vstack([sphere.faces, sphere.faces + len(sphere.vertices)])
     assert patch_genus(two) == 0  # two spheres
+    # F-7: vertex pinches are not handles
+    assert patch_genus([[0, 1, 2], [0, 3, 4]]) == 0  # bowtie: two triangles sharing one vertex
+    disk = sphere.faces[sphere.triangles_center[:, 2] > 0]
+    bnd = np.unique(sphere.faces[sphere.triangles_center[:, 2] <= 0].reshape(-1))
+    v_rim = int(np.intersect1d(np.unique(disk.reshape(-1)), bnd)[0])  # a vertex on the disk's rim
+    n = len(sphere.vertices)
+    touching = np.vstack([disk, [[v_rim, n, n + 1]]])  # a triangle touching the rim at one vertex
+    assert patch_genus(touching) == 0
+    holed_torus = trimesh.creation.torus(2, 0.5)
+    assert patch_genus(holed_torus.faces[1:]) == 1  # a torus with one face removed

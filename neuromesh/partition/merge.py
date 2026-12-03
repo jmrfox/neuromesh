@@ -984,35 +984,44 @@ def attachment_neighbour(cands) -> tuple[int, int]:
 
 
 def patch_genus(faces: np.ndarray) -> int:
-    """Genus of a triangle patch (a face subset of a closed edge-manifold mesh):
-    (2c - chi - b) / 2 summed over its pieces, with c pieces, chi = V - E + F and b
-    boundary loops (boundary edges grouped by shared vertices)."""
+    """Genus of a triangle patch (a face subset of an edge-manifold mesh).
+
+    Uses chi = V - E + F = 2c - 2g - b over the patch's c pieces with b boundary loops.
+    A vertex where two fans of patch faces meet only at that point (a pinch) is counted
+    once per fan, and boundary loops are traced on that split surface: otherwise a pinch
+    reads as a handle (two triangles sharing one vertex would have genus 1)."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
+    def components(n, a, b):
+        g = coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n))
+        return connected_components(g, directed=False)
+
     f = np.asarray(faces, dtype=np.int64)
-    if len(f) == 0:
+    nf = len(f)
+    if nf == 0:
         return 0
-    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
-    ue, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
-    verts, vinv = np.unique(f, return_inverse=True)
-    chi = len(verts) - len(ue) + len(f)
-    # pieces: faces joined through shared (interior) edges
-    fid = np.tile(np.arange(len(f)), 3)  # e stacks the (0,1), (1,2), (2,0) edges of all faces in turn
-    inv = inv.reshape(-1)
-    order = np.argsort(inv, kind="stable")
-    a, b = fid[order][:-1], fid[order][1:]
-    same = inv[order][:-1] == inv[order][1:]
-    A = coo_matrix((np.ones(int(same.sum())), (a[same], b[same])), shape=(len(f), len(f)))
-    c = connected_components(A, directed=False)[0]
-    be = ue[cnt == 1]
-    nb = 0
-    if len(be):
-        ids, binv = np.unique(be, return_inverse=True)
-        binv = binv.reshape(-1, 2)
-        B = coo_matrix((np.ones(len(binv)), (binv[:, 0], binv[:, 1])), shape=(len(ids), len(ids)))
-        nb = connected_components(B, directed=False)[0]
-    return int(round((2 * c - chi - nb) / 2))
+    # halfedge 3k+j runs from corner 3k+j to corner 3k+(j+1)%3 of face k
+    corner = np.arange(3 * nf)
+    nxt = corner - corner % 3 + (corner % 3 + 1) % 3
+    vv = f.reshape(-1)
+    key = np.sort(np.stack([vv[corner], vv[nxt]], 1), axis=1)
+    edges, eid, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    eid = eid.reshape(-1)
+    order = np.argsort(eid, kind="stable")
+    same = np.flatnonzero(eid[order][:-1] == eid[order][1:])
+    h1, h2 = order[same], order[same + 1]  # the two halfedges of each interior edge (opposite ways)
+    # corners of one vertex joined across an interior edge: h1's start = h2's end, and vice versa
+    n_split, cls = components(3 * nf, np.concatenate([h1, nxt[h1]]), np.concatenate([nxt[h2], h2]))
+    pieces = components(nf, h1 // 3, h2 // 3)[0]
+    chi = n_split - len(edges) + nf
+    bnd = np.flatnonzero(cnt[eid] == 1)
+    loops = 0
+    if len(bnd):
+        a, b = cls[bnd], cls[nxt[bnd]]
+        on = np.unique(np.concatenate([a, b]))
+        loops = components(len(on), np.searchsorted(on, a), np.searchsorted(on, b))[0]
+    return int(round((2 * pieces - chi - loops) / 2))
 
 
 @dataclass
