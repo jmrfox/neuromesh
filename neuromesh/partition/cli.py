@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 from . import merge as M
 from .io import InputMeshError, load_mesh, read_sdf, read_seg, write_sdf
 from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, partition_mesh
@@ -77,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--spine-min-area-fraction", type=float, default=M.DEFAULT_SPINE_MIN_AREA_FRACTION,
                     help="D-16: a spine smaller than this fraction of the cell's surface joins the soma or "
                     "dendrite it attaches to; 0 turns this off")
+    mg.add_argument("--fov-box", default=None, metavar="auto|x0,y0,z0,x1,y1,z1",
+                    help="field-of-view box (D-20; off by default): a spine that reaches it and has no neck "
+                         "(a rim piece of a dendrite's flat cut end) joins its dendrite; auto = mesh bounding box")
+    mg.add_argument("--fov-margin", type=float, default=M.DEFAULT_FOV_MARGIN,
+                    help="how near the FOV box counts as reaching it, as a fraction of its largest side")
     mg.add_argument("--label-rule", choices=list(M.LABEL_RULES), default="structure",
                     help="structure: dendrites are big processes and the path to them, every other connected "
                     "group of parts is one spine (D-15); sdf: the thinness-percentile rule of PR #1")
@@ -98,11 +105,29 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     log = (lambda *a: None) if args.quiet else (lambda *a: print("[neuromesh]", *a, flush=True))
     t0 = time.perf_counter()
+    if not args.fov_margin >= 0:  # (also rejects nan)
+        print(f"error: --fov-margin must be >= 0, got {args.fov_margin}", file=sys.stderr)
+        return 2
+    fov_box = args.fov_box
+    if fov_box is not None and fov_box != "auto":
+        try:
+            fov_box = tuple(float(x) for x in fov_box.split(","))
+            if len(fov_box) != 6:
+                raise ValueError("need 6 numbers")
+        except ValueError:
+            print("error: --fov-box takes auto or x0,y0,z0,x1,y1,z1", file=sys.stderr)
+            return 2
     try:
         mesh, report = load_mesh(args.input, repair=args.repair, keep_largest=args.keep_largest)
     except InputMeshError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if fov_box is not None:
+        try:
+            M.resolve_fov_box(np.asarray(mesh.vertices, dtype=np.float64), fov_box, args.fov_margin)
+        except M.FovBoxError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     log(f"loaded {args.input}: {report.faces} faces"
         + (f" (repaired: {report.holes_filled} holes filled, {report.faces_dropped} faces dropped)"
            if report.repaired else ""))
@@ -123,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         spine_max_length=args.spine_max_length or None,
         spine_min_area_fraction=args.spine_min_area_fraction, label_rule=args.label_rule,
         leaf_stub_into_soma=args.leaf_stub_into_soma,
+        fov_box=fov_box, fov_margin=args.fov_margin,
         merge_dents=args.merge_dents,
         plane_band=args.plane_band, check_caps=args.check_caps,
     )

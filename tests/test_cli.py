@@ -82,3 +82,16 @@ def test_no_postprocess_help_has_no_misleading_default():
     text = " ".join(build_parser().format_help().split())
     assert "default: True" not in text  # store_false flags (e.g. --no-postprocess) would show it
     assert "(default: keep them) (default" not in text
+
+
+def test_cli_bad_fov_box_exits_2(tmp_path, capsys):
+    code = main(["--input", str(tmp_path / "x.obj"), "--output-dir", str(tmp_path / "out"), "--fov-box", "1,2,3"])
+    assert code == 2
+    assert "--fov-box" in capsys.readouterr().err
+
+
+def test_cli_negative_fov_margin_exits_2(tmp_path, capsys):
+    code = main(["--input", str(tmp_path / "x.obj"), "--output-dir", str(tmp_path / "out"),
+                 "--fov-box", "auto", "--fov-margin", "-1"])
+    assert code == 2
+    assert "--fov-margin" in capsys.readouterr().err
