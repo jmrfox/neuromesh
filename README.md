@@ -98,7 +98,10 @@ merging a spine into its neighbour:
 
 The defaults lean toward more, anatomically pure parts (D-8): one dendrite may come out as a chain of several
 dendrite parts, but a part never mixes soma, dendrite and spine surface. Small thick leaves on the soma are not
-merged into it (D-10; `--leaf-stub-into-soma` restores the C++ behaviour).
+merged into it (D-10; `--leaf-stub-into-soma` restores the C++ behaviour). The one exception is a **dent**: a leaf
+part whose closed volume is not positive, i.e. a flat or concave patch rather than a protrusion. It can't be a
+compartment (R3 needs a positive volume), so it joins its only neighbour, the soma included, and the log lists
+it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
 
 ## How it works
 
