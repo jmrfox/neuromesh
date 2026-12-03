@@ -227,7 +227,23 @@ def _cap_boundary_is_simple(tris: np.ndarray) -> bool:
     if len(b) == 0:
         return False
     deg = np.bincount(b.reshape(-1))
-    return bool((deg[deg > 0] == 2).all())
+    if not (deg[deg > 0] == 2).all():
+        return False
+    # degree 2 everywhere: one or more disjoint cycles; walk one and require it uses every edge
+    nbr: dict[int, list[int]] = {}
+    for x, y in b.tolist():
+        nbr.setdefault(x, []).append(y)
+        nbr.setdefault(y, []).append(x)
+    start = int(b[0, 0])
+    prev, cur, steps = -1, start, 0
+    while True:
+        a0, a1 = nbr[cur]
+        nxt = a1 if a0 == prev else a0
+        prev, cur = cur, nxt
+        steps += 1
+        if cur == start or steps > len(b):
+            break
+    return steps == len(b)
 
 
 def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:

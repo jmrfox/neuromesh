@@ -138,3 +138,12 @@ def _perpendicular(n):
     a = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
     p = np.cross(n, a)
     return p / np.linalg.norm(p)
+
+
+def test_cap_boundary_must_be_one_loop():
+    from neuromesh.partition.checks import _cap_boundary_is_simple
+
+    one = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=float)
+    two = np.concatenate([one, one + 5.0])  # two disjoint triangles: two boundary loops
+    assert _cap_boundary_is_simple(one)
+    assert not _cap_boundary_is_simple(two)

@@ -189,3 +189,20 @@ def test_small_part_on_a_handle_becomes_a_spine():
     assert [c["kind"] for c in result.log["handle_cases"]] == ["handle_small_part_relabelled_spine"]
     con = [j for j in result.junctions if j.kind == "contact"]
     assert len(con) == 1 and con[0].parts[1] == spines[0].id
+
+
+def test_segment_seg_empty_part_is_reported():
+    """S-7: a part that can't get a face in segment.seg is listed, not silent."""
+    from neuromesh.partition.cut import MeshState
+    from neuromesh.partition.pipeline import _labels_on_input
+
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=float)
+    # One input face split into two pieces, one per part. Whichever part gets it,
+    # the owner has no other face to give up, so the other part stays empty.
+    f = np.array([[0, 1, 2], [1, 3, 2]])
+    st = MeshState(v, f, np.array([0, 1]))
+    st.origin = np.array([0, 0])  # both pieces come from input face 0
+    empty = []
+    out = _labels_on_input(st, 1, empty)
+    assert out.tolist() == [0] or out.tolist() == [1]
+    assert len(empty) == 1

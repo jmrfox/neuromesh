@@ -51,7 +51,7 @@ class PartitionOptions:
     soma_id: int | None = None  # segment id after the graph cut, as the C++ --soma-id
     spine_max_faces: int | None = None
     spine_max_area_fraction: float = M.DEFAULT_SPINE_MAX_AREA_FRACTION
-    spine_max_length: float | None = M.DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII  # in soma radii; None = no limit
+    spine_max_length: float | None = M.DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII  # in soma radii; None or <= 0 = no limit
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
     merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
@@ -317,7 +317,12 @@ def partition_mesh(
             mean_sdf=float(np.average(face_sdf[sel], weights=area_w)) if area_w.sum() > 0 else 0.0,
             caps=caps,
         ))
-    face_parts = _labels_on_input(state, len(faces))
+    empty_in_seg: list[int] = []
+    face_parts = _labels_on_input(state, len(faces), empty_in_seg)
+    if empty_in_seg:
+        log["segment_seg_empty_parts"] = empty_in_seg
+        if verbose:
+            print(f"[neuromesh] warning: parts {empty_in_seg} have no face in segment.seg", flush=True)
     done()
 
     done = stage("mixed")
@@ -406,13 +411,16 @@ def _face_areas(v, f):
     return 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
 
 
-def _labels_on_input(state: MeshState, n_input: int) -> np.ndarray:
+def _labels_on_input(state: MeshState, n_input: int, empty: list | None = None) -> np.ndarray:
     """Part id per input face (for ``segment.seg``).
 
     A face split by a plane cut goes to the part holding most of its area.  A part
     left with no whole input face this way (all its faces are pieces of split
     faces, e.g. a short spine cut flat) then claims the input face where it holds
-    the largest share, so every part keeps at least one face in the file.
+    the largest share, from a part that keeps another face.  If no such face
+    exists (every face it touches is the only face of another part), the part
+    stays empty and its id is appended to ``empty`` (logged as
+    ``segment_seg_empty_parts``).
     """
     area = _face_areas(state.vertices, state.faces)
     n_parts = int(state.labels.max()) + 1
@@ -440,4 +448,8 @@ def _labels_on_input(state: MeshState, n_input: int) -> np.ndarray:
                 out[face[k]] = p
                 counts[p] += 1
                 break
+        else:
+            # every input face it touches belongs to a part with no other face
+            if empty is not None:
+                empty.append(int(p))
     return out

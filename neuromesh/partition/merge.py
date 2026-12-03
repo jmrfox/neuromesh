@@ -34,11 +34,11 @@ DEFAULT_MIN_SPINE_FACES = 10
 DEFAULT_BRIDGE_MAX_FACES = 250
 DEFAULT_SPINE_SDF_PERCENTILE = 80.0
 DEFAULT_MAX_PASSES = 64
-DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025
+DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025  # a spine has at most 2.5% of the cell's surface
 # A spine is at most this long (extent along its principal axis) in soma radii,
 # the soma radius being sqrt(soma surface area / 4 pi).  Longer thin parts are
 # processes, so dendrite (README / D-10).
-DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII = 1.5  # a spine has at most 2.5% of the cell's surface
+DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII = 1.5
 
 
 @dataclass
@@ -518,8 +518,9 @@ class _Regularizer:
         thr = compute_percentile(med.tolist(), rule.spine_sdf_percentile)
         total = float(self.face_areas.sum())
         max_len = None
-        if rule.spine_max_length_soma_radii is not None and self.vertices is not None:
-            max_len = rule.spine_max_length_soma_radii * float(np.sqrt(area[self.soma] / (4 * np.pi)))
+        limit = rule.spine_max_length_soma_radii
+        if limit is not None and limit > 0 and self.vertices is not None:  # <= 0 or None: no limit
+            max_len = limit * float(np.sqrt(area[self.soma] / (4 * np.pi)))
         too_long = 0
         out = []
         for i in range(n):

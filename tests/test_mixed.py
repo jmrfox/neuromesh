@@ -68,3 +68,14 @@ def test_spine_length_limit():
     assert sum(p.label == "spine" for p in tight.parts) == 0
     assert tight.log["too_long_for_spine"] == 3
     assert "length <=" in tight.log["spine_rule"]
+
+
+def test_spine_max_length_zero_means_no_limit_in_python_too():
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    m = make_synthetic_neuron().mesh
+    for off in (0, 0.0, -1.0, None):
+        r = partition_mesh(m, cut_mode="edge", spine_max_length=off)
+        assert sum(p.label == "spine" for p in r.parts) == 3, off
+        assert r.log["too_long_for_spine"] == 0
+        assert "length <=" not in r.log["spine_rule"]

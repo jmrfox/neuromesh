@@ -30,19 +30,36 @@ def test_plane_cuts_keep_part_volumes_close_to_edge_mode(touching_heads):
 
 
 def test_touching_head_necks_stay_in_a_spine(touching_heads):
+    """All three spines, including spine 2, whose edge loop sits on a flared foot
+    about 5x the neck's section (review F-5): its neck must not go to the dendrite."""
     syn, _, plane = touching_heads
     centres = syn.mesh.triangles_center
     labels = {p.id: p.label for p in plane.parts}
-    for spec in syn.spines[:2]:
+    assert len(syn.spines) == 3
+    for spec in syn.spines:
         mid = spec.base + spec.axis * spec.neck_length / 2
         f = int(np.argmin(np.linalg.norm(centres - mid, axis=1)))
         assert labels[int(plane.face_parts[f])] == "spine"
 
 
+def test_third_spine_is_cut_flat_at_its_neck(touching_heads):
+    syn, edge, plane = touching_heads
+    spec = syn.spines[2]
+    centres = syn.mesh.triangles_center
+    f = int(np.argmin(np.linalg.norm(centres - (spec.base + spec.axis * spec.neck_length / 2), axis=1)))
+    part = int(plane.face_parts[f])
+    j = next(j for j in plane.junctions if j.parts[1] == part and j.kind == "attachment")
+    assert j.mode == "plane"
+    assert abs(j.equivalent_radius - spec.neck_radius) < 0.05 * spec.neck_radius
+    up = float((np.asarray(j.point) - spec.base) @ spec.axis)
+    assert 0.0 <= up < 0.5 * spec.neck_length  # X near the neck base, not at the head
+    assert 0.9 <= plane.parts[part].volume / edge.parts[part].volume <= 1.1
+
+
 def test_rejected_slide_is_logged(touching_heads):
     _, _, plane = touching_heads
     reasons = [j.fallback_reason for j in plane.junctions if j.mode == "edge"]
-    assert any("volume by" in r or "of the old loop's area" in r for r in reasons), reasons
+    assert any("volume by" in r or "smallest cross-section" in r for r in reasons), reasons
 
 
 # ---- F-3: every reachable fallback reason ---------------------------------------------
@@ -60,13 +77,48 @@ def test_fallback_no_faces_near_the_loop():
     assert all("no faces near the loop" in j.fallback_reason for j in r.junctions)
 
 
-def test_fallback_cap_area_drop_near_soma():
+def test_spine_near_soma_variant_cuts_its_spine_at_the_neck():
+    """Round 1 asserted a cap-area rejection here; that was the guard refusing the
+    neck (its reference was the flared edge loop, F-5).  Now the neck is cut."""
     from neuromesh.partition.synthetic import make_synthetic_neuron
 
-    r = partition_mesh(make_synthetic_neuron(spine_positions=((+1, 5.3, 0.0), (+1, 11.0, 0.0))).mesh,
-                       cut_mode="plane")
+    syn = make_synthetic_neuron(spine_positions=((+1, 5.3, 0.0), (+1, 11.0, 0.0)))
+    r = partition_mesh(syn.mesh, cut_mode="plane")
     assert r.checks.ok
-    assert any("of the old loop's area" in x for x in _edge_reasons(r)), _edge_reasons(r)
+    spines = [p.id for p in r.parts if p.label == "spine"]
+    att = [j for j in r.junctions if j.parts[1] in spines and j.kind == "attachment"]
+    assert att and all(j.mode == "plane" for j in att)
+    assert any(abs(j.equivalent_radius - syn.spines[1].neck_radius) < 0.01 for j in att)
+
+
+def test_fallback_cap_area_drop_after_a_larger_section():
+    """The cap-area guard: an offset whose section is under 1/4 of a section found
+    at an earlier offset is rejected.  Forced by trying the head (+1.5, refused by
+    the volume limit) before the neck (+0.25, 21% of the head's section)."""
+    from neuromesh.partition.cut import MeshState
+    from neuromesh.partition.pipeline import _closed_part_volumes
+    from neuromesh.partition.plane import PlaneCutRejected, plane_cut
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 5.3, 0.0), (+1, 11.0, 0.0)))
+    r = partition_mesh(syn.mesh, cut_mode="edge")
+    j = next(j for j in r.junctions if r.parts[j.parts[1]].label == "spine")
+    st = MeshState(np.asarray(syn.mesh.vertices), np.asarray(syn.mesh.faces), r.face_parts)
+
+    class Spec:
+        def __init__(self, jj):
+            self.parent, self.child, self.vertices = jj.parts[0], jj.parts[1], jj.loop_vertices
+
+    vol = _closed_part_volumes(st, [Spec(x) for x in r.junctions], len(r.parts))
+    with pytest.raises(PlaneCutRejected) as exc:
+        plane_cut(st, j.parts[0], j.parts[1], j.loop_vertices, part_volumes=dict(vol),
+                  reference_volumes=dict(vol), offsets=(1.5, 0.25))
+    assert "volume by" in str(exc.value)
+    assert "of the smallest cross-section at an earlier offset" in str(exc.value)
+    # the neck alone is accepted
+    res = plane_cut(st, j.parts[0], j.parts[1], j.loop_vertices, part_volumes=dict(vol),
+                    reference_volumes=dict(vol), offsets=(0.25,))
+    assert res.faces_split > 0
 
 
 def test_fallback_handle_spine_has_no_separating_loop():

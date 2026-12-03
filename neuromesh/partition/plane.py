@@ -60,7 +60,7 @@ def _fan_volume(pts: np.ndarray) -> float:
 DEFAULT_OFFSETS = (0.0, 0.25, 0.5, 1.0, 1.5, -0.25, -0.5)
 SNAP = 1e-3  # snap distance, in mean loop edge lengths
 MAX_VOLUME_CHANGE = 0.25  # a plane cut may change either part's volume by at most 25% ...
-MIN_CAP_AREA_RATIO = 0.25  # ... and may not shrink the cap below 1/4 of the old loop's area
+MIN_CAP_AREA_RATIO = 0.25  # ... and may not give a cap under 1/4 of the smallest cross-section seen at earlier offsets
 
 
 def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: float = 2.0,
@@ -79,8 +79,11 @@ def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: f
     volume (``reference_volumes``, default: the volumes before this cut; the
     pipeline passes the edge-mode volumes, so the limit holds over all of a
     part's cuts), or if the flat cap's area is below ``MIN_CAP_AREA_RATIO`` of
-    the old loop's area.  Both catch a plane that slid up a spine towards its
-    tip.  A rejected offset makes the next one be tried.
+    the smallest closed separating cross-section found at the offsets tried
+    before it (whatever rejected those).  The reference is not the old edge
+    loop: a loop on a spine's flared foot can be 5x the neck's section, and the
+    neck cut is the one wanted.  Both guards catch a plane that slid past a
+    neck towards a tip.  A rejected offset makes the next one be tried.
     """
     V = state.vertices
     lv = np.asarray(loop_vertices, dtype=np.int64)
@@ -89,17 +92,19 @@ def plane_cut(state, parent: int, child: int, loop_vertices: np.ndarray, band: f
     fit = fit_plane(pts, orient_like=-area_vec)
     radius = float(np.linalg.norm(pts - fit.centroid, axis=1).max())
     reasons = []
+    sections: list[float] = []  # areas of the separating cross-sections found so far
     for off in offsets:
         c = fit.centroid + off * radius * fit.normal
         try:
             return _cut_at(state, parent, child, lv, pts, c, fit.normal, band * radius, part_volumes,
-                           reference_volumes)
+                           reference_volumes, sections)
         except PlaneCutRejected as exc:
             reasons.append(str(exc))
     raise PlaneCutRejected(reasons[0] if len(set(reasons)) == 1 else "; ".join(dict.fromkeys(reasons)))
 
 
-def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes, reference_volumes=None) -> PlaneCutResult:
+def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes, reference_volumes=None,
+            sections: list | None = None) -> PlaneCutResult:
     V = state.vertices
     F = state.faces
     L = state.labels
@@ -392,12 +397,14 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes, reference_vo
     p2 = np.stack([(cyc_pts - c) @ u_, (cyc_pts - c) @ w_], axis=1)
     if not polygon_is_simple_2d(p2):
         raise PlaneCutRejected("the cross-section is not a simple polygon")
-    old_area = 0.5 * float(np.linalg.norm(newell_normal(pts)))
     new_area = 0.5 * float(np.linalg.norm(newell_normal(cyc_pts)))
-    if old_area > 0 and new_area < MIN_CAP_AREA_RATIO * old_area:
-        raise PlaneCutRejected(
-            f"the flat cap would be {new_area / old_area:.0%} of the old loop's area (limit "
-            f"{MIN_CAP_AREA_RATIO:.0%}): the plane slid too far into a part")
+    if sections is not None:
+        smallest = min(sections) if sections else None
+        sections.append(new_area)
+        if smallest and new_area < MIN_CAP_AREA_RATIO * smallest:
+            raise PlaneCutRejected(
+                f"the flat cap would be {new_area / smallest:.0%} of the smallest cross-section at an earlier "
+                f"offset (limit {MIN_CAP_AREA_RATIO:.0%}): the plane slid too far into a part")
     if len(np.unique(np.round(cyc_pts, 12), axis=0)) != len(cyc_pts):
         raise PlaneCutRejected("the new loop would touch itself (two loop points coincide)")
     new_ids = {}
