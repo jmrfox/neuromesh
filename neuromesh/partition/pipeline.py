@@ -1,0 +1,347 @@
+"""``partition_mesh``: SDF -> segment -> merge + label -> cut + cap."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import trimesh
+
+from . import merge as M
+from .checks import CheckReport, check_partition, signed_volume
+from .cut import Junction, MeshState, assemble_parts, count_cap_surface_hits, make_cap
+from .io import InputReport, validate_mesh, write_obj, write_seg
+from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS, compute_sdf, default_window
+from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA, segment_from_sdf
+from .topology import twin_halfedges
+
+CUT_MODES = ("plane", "edge")
+DEFAULT_MAX_SMOOTHING_WINDOW = 10
+
+
+@dataclass
+class PartitionOptions:
+    """All tunable parameters (C++ defaults where the C++ has them)."""
+
+    cut_mode: str = "plane"
+    # input (R1)
+    repair: bool = False
+    keep_largest: bool = False
+    # SDF
+    rays: int = DEFAULT_RAYS
+    cone_angle: float = DEFAULT_CONE_ANGLE
+    postprocess: bool = True
+    smoothing_window: int | None = None  # None: CGAL's sqrt(faces/2000)+1, capped
+    max_smoothing_window: int = DEFAULT_MAX_SMOOTHING_WINDOW
+    ray_engine: str = "auto"
+    # segment
+    clusters: int = DEFAULT_CLUSTERS
+    lam: float = DEFAULT_LAMBDA
+    seed: int = 0
+    # merge + label
+    min_faces: int = M.DEFAULT_MIN_FACES
+    min_spine_faces: int = M.DEFAULT_MIN_SPINE_FACES
+    bridge_max_faces: int = M.DEFAULT_BRIDGE_MAX_FACES
+    spine_sdf_percentile: float = M.DEFAULT_SPINE_SDF_PERCENTILE
+    max_passes: int = M.DEFAULT_MAX_PASSES
+    soma_id: int | None = None  # segment id after the graph cut, as the C++ --soma-id
+    spine_max_faces: int | None = None
+    soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
+    # plane cut
+    plane_band: float = 2.0  # search radius around the loop, in loop radii
+    check_caps: bool = True
+
+    def merge_options(self) -> M.MergeOptions:
+        return M.MergeOptions(
+            min_faces=self.min_faces,
+            min_spine_faces=self.min_spine_faces,
+            bridge_max_faces=self.bridge_max_faces,
+            spine_sdf_percentile=self.spine_sdf_percentile,
+            soma_id=self.soma_id,
+            max_passes=self.max_passes,
+            soma_rule=self.soma_rule,
+        )
+
+
+@dataclass
+class Part:
+    id: int
+    label: str  # soma / dendrite / spine
+    mesh: trimesh.Trimesh
+    surface_faces: int  # faces taken from the input surface (caps excluded)
+    volume: float
+    area: float
+    mean_sdf: float
+    caps: dict[int, tuple[int, int]]  # junction id -> (first face, count) in mesh.faces
+
+    @property
+    def filename(self) -> str:
+        return f"part_{self.id:03d}_{self.label}.obj"
+
+
+@dataclass
+class PartitionResult:
+    parts: list[Part]
+    junctions: list[Junction]
+    face_parts: np.ndarray  # part id per input face
+    sdf: np.ndarray  # per input face
+    segments: np.ndarray  # graph-cut segment id per input face
+    options: PartitionOptions
+    input_report: InputReport
+    input_volume: float
+    checks: CheckReport | None = None
+    log: dict = field(default_factory=dict)
+    timings: dict = field(default_factory=dict)
+
+    def run_checks(self) -> CheckReport:
+        self.checks = check_partition(
+            [(p.mesh.vertices, p.mesh.faces) for p in self.parts],
+            [p.caps for p in self.parts],
+            [j.to_record() for j in self.junctions],
+            self.input_volume,
+        )
+        return self.checks
+
+    def save(self, out_dir: str | os.PathLike) -> Path:
+        out = Path(out_dir)
+        (out / "parts").mkdir(parents=True, exist_ok=True)
+        for old in (out / "parts").glob("part_*.obj"):
+            old.unlink()
+        records = []
+        for p in self.parts:
+            write_obj(out / "parts" / p.filename, p.mesh.vertices, p.mesh.faces,
+                      header=f"neuromesh part {p.id} ({p.label})")
+            records.append({
+                "id": p.id,
+                "label": p.label,
+                "faces": int(p.surface_faces),
+                "volume": float(p.volume),
+                "area": float(p.area),
+                "mean_sdf": float(p.mean_sdf),
+                "file": f"parts/{p.filename}",
+                "caps": [
+                    {"junction": int(j), "first_face": int(s), "face_count": int(k)}
+                    for j, (s, k) in sorted(p.caps.items())
+                ],
+            })
+        (out / "parts.json").write_text(json.dumps({"parts": records}, indent=2))
+        (out / "junctions.json").write_text(
+            json.dumps({"junctions": [j.to_record() for j in self.junctions]}, indent=2)
+        )
+        write_seg(out / "segment.seg", self.face_parts)
+        (out / "partition_log.txt").write_text(self.log_text())
+        return out
+
+    def log_text(self) -> str:
+        o = self.options
+        lines = ["# neuromesh-partition (python) v1"]
+        ir = self.input_report
+        lines += [
+            f"input {ir.source}",
+            f"input_faces {ir.faces}",
+            f"input_vertices {ir.vertices}",
+            f"input_volume {self.input_volume:.10g}",
+            f"input_repaired {int(ir.repaired)} components_dropped {ir.components_dropped} "
+            f"faces_dropped {ir.faces_dropped} holes_filled {ir.holes_filled} inverted {int(ir.inverted)}",
+            f"cut_mode {o.cut_mode}",
+        ]
+        for k, v in sorted(asdict(o).items()):
+            lines.append(f"option {k} {v}")
+        for k, v in self.log.items():
+            lines.append(f"{k} {v}")
+        modes = [j.mode for j in self.junctions]
+        lines.append(f"junctions {len(self.junctions)} plane {modes.count('plane')} edge {modes.count('edge')}")
+        fb = [j for j in self.junctions if j.fallback_reason]
+        lines.append(f"plane_fallbacks {len(fb)}")
+        for j in fb:
+            lines.append(f"  fallback junction {j.id} parts {j.parts[0]}-{j.parts[1]}: {j.fallback_reason}")
+        lines.append(f"fan_caps {sum(j.triangulation == 'fan' for j in self.junctions)}")
+        lines.append(f"cap_surface_hits {sum(j.cap_surface_hits for j in self.junctions)}")
+        for k, v in self.timings.items():
+            lines.append(f"time_{k}_s {v:.2f}")
+        if self.checks is not None:
+            lines.append(f"checks {'PASS' if self.checks.ok else 'FAIL'}: {self.checks.summary()}")
+            lines += [f"  {f}" for f in self.checks.failures]
+        lines.append("")
+        lines.append("# part label faces volume")
+        for p in self.parts:
+            lines.append(f"{p.id} {p.label} {p.surface_faces} {p.volume:.6g}")
+        return "\n".join(lines) + "\n"
+
+
+def partition_mesh(
+    mesh: trimesh.Trimesh,
+    cut_mode: str = "plane",
+    *,
+    sdf: np.ndarray | None = None,
+    segments: np.ndarray | None = None,
+    source: str = "<mesh>",
+    verbose: bool = False,
+    **options,
+) -> PartitionResult:
+    """Partition a closed, single-piece neuron surface into labelled closed parts.
+
+    ``sdf`` / ``segments`` may be given (per face of the validated mesh) to skip
+    those stages, e.g. from C++ ``.sdf``/``.seg`` sidecars.  Other keyword
+    arguments are ``PartitionOptions`` fields.
+    """
+    if cut_mode not in CUT_MODES:
+        raise ValueError(f"cut_mode must be one of {CUT_MODES}, got {cut_mode!r}")
+    opts = PartitionOptions(cut_mode=cut_mode, **options)
+    timings: dict[str, float] = {}
+    log: dict = {}
+
+    def stage(name):
+        t = time.perf_counter()
+
+        def done():
+            timings[name] = time.perf_counter() - t
+            if verbose:
+                print(f"[neuromesh] {name}: {timings[name]:.1f} s")
+
+        return done
+
+    done = stage("load")
+    clean, report = validate_mesh(mesh, repair=opts.repair, keep_largest=opts.keep_largest, source=source)
+    vertices = np.asarray(clean.vertices, dtype=np.float64)
+    faces = np.asarray(clean.faces, dtype=np.int64)
+    input_volume = signed_volume(vertices, faces)
+    twin = twin_halfedges(faces, len(vertices))
+    done()
+
+    done = stage("sdf")
+    if sdf is None:
+        window = opts.smoothing_window
+        if window is None:
+            window = min(default_window(len(faces)), opts.max_smoothing_window)
+        res = compute_sdf(clean, rays=opts.rays, cone_angle=opts.cone_angle, postprocess=opts.postprocess,
+                          smoothing_window=window, engine=opts.ray_engine)
+        sdf_values = res.values
+        log.update(sdf_engine=res.engine, sdf_window=res.window, sdf_missing=res.missing,
+                   sdf_raw_min=f"{res.raw_min:.6g}", sdf_raw_max=f"{res.raw_max:.6g}")
+    else:
+        sdf_values = np.asarray(sdf, dtype=np.float64)
+        if len(sdf_values) != len(faces):
+            raise ValueError("sdf has the wrong length for this mesh")
+        log.update(sdf_source="given")
+    done()
+
+    done = stage("segment")
+    if segments is None:
+        seg = segment_from_sdf(vertices, faces, sdf_values, clusters=opts.clusters, lam=opts.lam,
+                               seed=opts.seed, twin=twin)
+        segs = seg.segments
+        log.update(segments=seg.n_segments, gmm_means=np.round(seg.gmm_means, 4).tolist())
+    else:
+        segs = np.asarray(segments, dtype=np.int64)
+        log.update(segments=len(np.unique(segs)), segments_source="given")
+    done()
+
+    done = stage("merge")
+    mr = M.merge_segments(segs, sdf_values, twin, opts.merge_options(), face_areas=_face_areas(vertices, faces))
+    log.update(merged_segments=mr.segments_after, merge_operations=len(mr.merges),
+               soma_segment=mr.soma_segment, spine_sdf_threshold=f"{mr.spine_sdf_threshold:.6g}")
+    labels, soma, reg = M.regularize_parts(faces, twin, mr.labels, mr.soma_segment, min_faces=opts.min_faces)
+    tree = M.build_part_tree(labels, soma, sdf_values, twin, spine_sdf_percentile=opts.spine_sdf_percentile,
+                             min_spine_faces=opts.min_spine_faces, spine_max_faces=opts.spine_max_faces)
+    log.update(
+        regularize_faces_moved=reg.faces_moved,
+        regularize_pinches=reg.pinches_fixed,
+        regularize_triple_fixes=reg.triple_fixes,
+        regularize_merges=len(reg.merges),
+        regularize_merge_rules=dict(_count(r for _, _, r in reg.merges)),
+        parts=len(tree.kinds),
+        part_labels=dict(_count(tree.kinds)),
+    )
+    done()
+
+    done = stage("cut")
+    state = MeshState(vertices, faces, tree.labels)
+    junctions = cut_and_cap(state, tree, opts)
+    done()
+
+    done = stage("assemble")
+    parts = []
+    built = assemble_parts(state, junctions, len(tree.kinds))
+    face_sdf = sdf_values[state.origin]
+    for i, (pv, pf, _, n_surf) in enumerate(built):
+        caps = {}
+        start = n_surf
+        for j in junctions:
+            if i in j.parts:
+                caps[j.id] = (start, len(j.cap_triangles))
+                start += len(j.cap_triangles)
+        m = trimesh.Trimesh(pv, pf, process=False)
+        sel = state.labels == i
+        area_w = _face_areas(state.vertices, state.faces[sel])
+        parts.append(Part(
+            id=i, label=tree.kinds[i], mesh=m, surface_faces=n_surf,
+            volume=signed_volume(pv, pf), area=float(m.area),
+            mean_sdf=float(np.average(face_sdf[sel], weights=area_w)) if area_w.sum() > 0 else 0.0,
+            caps=caps,
+        ))
+    face_parts = _labels_on_input(state, len(faces))
+    done()
+
+    result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
+                             log=log, timings=timings)
+    done = stage("checks")
+    result.run_checks()
+    done()
+    return result
+
+
+def cut_and_cap(state: MeshState, tree: M.PartTree, opts: PartitionOptions) -> list[Junction]:
+    from .plane import plane_cut  # local import keeps edge-only use light
+
+    order = list(range(1, len(tree.kinds)))
+    reasons: dict[int, str] = {}
+    normals: dict[int, np.ndarray] = {}
+    if opts.cut_mode == "plane":
+        for jid, child in enumerate(order):
+            parent = tree.parent[child]
+            ok, why, normal = plane_cut(state, parent, child, band=opts.plane_band)
+            if ok:
+                normals[jid] = normal
+            else:
+                reasons[jid] = why
+    junctions = []
+    for jid, child in enumerate(order):
+        parent = tree.parent[child]
+        if jid in normals:
+            j = make_cap(state, jid, parent, child, "plane", plane_normal=normals[jid])
+        else:
+            j = make_cap(state, jid, parent, child, "edge")
+            j.fallback_reason = reasons.get(jid)
+        junctions.append(j)
+    if opts.check_caps and junctions:
+        count_cap_surface_hits(junctions, state)
+    return junctions
+
+
+def _count(items):
+    out: dict = {}
+    for x in items:
+        out[x] = out.get(x, 0) + 1
+    return out
+
+
+def _face_areas(v, f):
+    t = v[f]
+    return 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+
+
+def _labels_on_input(state: MeshState, n_input: int) -> np.ndarray:
+    """Part id per input face; a face split by a plane cut takes the part with more of its area."""
+    area = _face_areas(state.vertices, state.faces)
+    out = np.full(n_input, -1, dtype=np.int64)
+    best = np.full(n_input, -1.0)
+    order = np.argsort(area)  # larger pieces written last win
+    o = state.origin[order]
+    out[o] = state.labels[order]
+    best[o] = area[order]
+    return out

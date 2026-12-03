@@ -1,0 +1,202 @@
+"""Cutting and capping: closed parts that share one identical cap per junction.
+
+Both modes end with the same step.  The boundary between a parent and a child
+part is one closed loop of mesh edges.  It is triangulated once, and the same
+triangles (same vertex ids, so the same coordinates bit for bit) close both
+parts: as-is for the child, flipped for the parent.
+
+``cut_mode="edge"`` uses the boundary the segmentation produced.
+``cut_mode="plane"`` first moves the boundary onto a plane fitted to it (see
+``plane_cut``), splitting the triangles the plane crosses, so the cap is flat.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .polygon import cap_geometry, fit_plane, newell_normal, triangulate_loop
+from .topology import halfedges, trace_loops
+
+
+@dataclass
+class Junction:
+    """One cut between a parent part (closer to the soma) and a child part."""
+
+    id: int
+    parts: tuple[int, int]  # (parent, child)
+    point: np.ndarray  # X: area-weighted centroid of the cap
+    normal: np.ndarray  # unit, from parent into child
+    area: float
+    equivalent_radius: float  # sqrt(area / pi)
+    perimeter: float
+    mode: str  # "plane" or "edge"
+    planarity_rms: float  # RMS distance of the loop from its best-fit plane
+    loop_vertices: np.ndarray = field(repr=False)  # global vertex ids, parent's direction
+    cap_triangles: np.ndarray = field(repr=False)  # global vertex ids, facing out of the parent
+    triangulation: str = "earcut"  # or "fan" (an extra centre vertex)
+    cap_surface_hits: int = 0  # cap diagonals that pass through the surface
+    fallback_reason: str | None = None  # why a requested plane cut fell back to edge
+
+    def to_record(self) -> dict:
+        return {
+            "id": int(self.id),
+            "parts": [int(self.parts[0]), int(self.parts[1])],
+            "point": [float(x) for x in self.point],
+            "normal": [float(x) for x in self.normal],
+            "area": float(self.area),
+            "equivalent_radius": float(self.equivalent_radius),
+            "perimeter": float(self.perimeter),
+            "mode": self.mode,
+            "planarity_rms": float(self.planarity_rms),
+        }
+
+
+class MeshState:
+    """Mutable vertices/faces/labels shared by all cuts (plane cuts add vertices)."""
+
+    def __init__(self, vertices: np.ndarray, faces: np.ndarray, labels: np.ndarray):
+        self.vertices = np.asarray(vertices, dtype=np.float64)
+        self.faces = np.asarray(faces, dtype=np.int64)
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.origin = np.arange(len(self.faces))  # input face each face came from
+        self._twin = None
+
+    @property
+    def twin(self) -> np.ndarray:
+        if self._twin is None:
+            from .topology import twin_halfedges
+
+            self._twin = twin_halfedges(self.faces, len(self.vertices))
+        return self._twin
+
+    def invalidate(self):
+        self._twin = None
+
+    def add_vertices(self, pts: np.ndarray) -> np.ndarray:
+        start = len(self.vertices)
+        self.vertices = np.vstack([self.vertices, pts])
+        return np.arange(start, start + len(pts))
+
+
+def junction_loop(state: MeshState, parent: int, child: int):
+    """The single boundary loop between ``parent`` and ``child`` (parent's direction)."""
+    twin = state.twin
+    h = np.arange(len(twin))
+    own = state.labels[h // 3]
+    other = state.labels[twin // 3]
+    hes = h[(own == parent) & (other == child)]
+    src, tgt = halfedges(state.faces)
+    loops = trace_loops(hes, src, tgt)
+    if len(loops) != 1:
+        raise RuntimeError(f"parts {parent} and {child} share {len(loops)} boundary loops, expected 1")
+    return loops[0]
+
+
+def make_cap(
+    state: MeshState,
+    jid: int,
+    parent: int,
+    child: int,
+    mode: str,
+    plane_normal: np.ndarray | None = None,
+) -> Junction:
+    """Triangulate the parent/child loop once and describe the junction."""
+    loop = junction_loop(state, parent, child)
+    lv = loop.vertices
+    pts = state.vertices[lv]
+    tri = triangulate_loop(pts, normal=plane_normal)
+    if tri.center is None and _reuses_mesh_edge(state, lv, tri.triangles):
+        tri = triangulate_loop(pts, normal=plane_normal, force_fan=True)
+    if tri.center is not None:
+        centre_id = state.add_vertices(tri.center[None, :])[0]
+        ids = np.concatenate([lv, [centre_id]])
+    else:
+        ids = lv
+    # triangulate_loop follows the loop (parent's halfedge direction), which is
+    # how the child's cap must run; the parent's cap is the flipped copy.
+    cap_parent = ids[tri.triangles][:, ::-1]
+    point, normal, area = cap_geometry(state.vertices, cap_parent)
+    seg = pts - np.roll(pts, -1, axis=0)
+    perimeter = float(np.linalg.norm(seg, axis=1).sum())
+    fit = fit_plane(pts)
+    return Junction(
+        id=jid,
+        parts=(parent, child),
+        point=point,
+        normal=normal,
+        area=area,
+        equivalent_radius=math.sqrt(area / math.pi) if area > 0 else 0.0,
+        perimeter=perimeter,
+        mode=mode,
+        planarity_rms=fit.rms,
+        loop_vertices=lv,
+        cap_triangles=cap_parent,
+        triangulation=tri.method,
+    )
+
+
+def _reuses_mesh_edge(state: MeshState, lv: np.ndarray, tris: np.ndarray) -> bool:
+    """True if a cap diagonal joins two loop vertices already joined by a mesh edge."""
+    t = lv[tris]
+    e = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1)
+    nv = np.int64(len(state.vertices))
+    keys = np.unique(e[:, 0] * nv + e[:, 1])
+    on_loop = np.isin(state.faces, lv)
+    near = state.faces[on_loop.sum(1) >= 2]
+    me = np.sort(np.concatenate([near[:, [0, 1]], near[:, [1, 2]], near[:, [2, 0]]]), axis=1)
+    loop_e = np.sort(np.stack([lv, np.roll(lv, -1)], 1), axis=1)
+    mesh_keys = np.setdiff1d(me[:, 0] * nv + me[:, 1], loop_e[:, 0] * nv + loop_e[:, 1])
+    return bool(np.isin(keys, mesh_keys).any())
+
+
+def count_cap_surface_hits(junctions: list[Junction], state: MeshState, caster=None) -> None:
+    """Flag cap diagonals (cap edges not on the loop) that pass through the surface."""
+    from .sdf import RayCaster
+
+    caster = caster or RayCaster(state.vertices, state.faces)
+    for j in junctions:
+        t = j.cap_triangles
+        e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+        e = np.unique(np.sort(e, axis=1), axis=0)
+        loop_e = np.sort(np.stack([j.loop_vertices, np.roll(j.loop_vertices, -1)], axis=1), axis=1)
+        nv = np.int64(len(state.vertices))
+        is_loop = np.isin(e[:, 0] * nv + e[:, 1], loop_e[:, 0] * nv + loop_e[:, 1])
+        diag = e[~is_loop]
+        if len(diag) == 0:
+            continue
+        a = state.vertices[diag[:, 0]]
+        b = state.vertices[diag[:, 1]]
+        d = b - a
+        length = np.linalg.norm(d, axis=1)
+        ok = length > 0
+        a, d, length, diag = a[ok], d[ok] / length[ok, None], length[ok], diag[ok]
+        # Ignore the 2% at each end, where the diagonal meets the surface anyway.
+        start = 0.02 * length
+        t_hit, fid = caster.first_hit(a + start[:, None] * d, d)
+        hit = (fid >= 0) & (t_hit < 0.96 * length)
+        if hit.any():
+            fv = state.faces[np.maximum(fid, 0)]
+            touches = (fv == diag[:, :1]).any(1) | (fv == diag[:, 1:]).any(1)
+            hit &= ~touches
+        j.cap_surface_hits = int(hit.sum())
+
+
+def assemble_parts(state: MeshState, junctions: list[Junction], n_parts: int):
+    """Closed (vertices, faces) per part plus its cap face ranges."""
+    caps_by_part: dict[int, list[np.ndarray]] = {i: [] for i in range(n_parts)}
+    for j in junctions:
+        p, c = j.parts
+        caps_by_part[p].append(j.cap_triangles)
+        caps_by_part[c].append(j.cap_triangles[:, ::-1])
+    order = np.argsort(state.labels, kind="stable")
+    bounds = np.searchsorted(state.labels[order], np.arange(n_parts + 1))
+    parts = []
+    for i in range(n_parts):
+        surf = state.faces[order[bounds[i] : bounds[i + 1]]]
+        f = np.vstack([surf, *caps_by_part[i]]) if caps_by_part[i] else surf
+        used, inv = np.unique(f, return_inverse=True)
+        parts.append((state.vertices[used], inv.reshape(-1, 3), used, len(surf)))
+    return parts
