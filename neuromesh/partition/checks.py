@@ -23,6 +23,8 @@ class CheckReport:
     contacts: int = 0  # contact junctions (extra loops of handles; not part of the tree)
     plane_x_on_cap: bool = True  # plane junctions: X in the cap plane and inside the cap
     failures: list[str] = field(default_factory=list)
+    # possible mixed parts (D-13): reported, never a failure; see neuromesh.partition.mixed
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:

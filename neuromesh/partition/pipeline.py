@@ -51,6 +51,7 @@ class PartitionOptions:
     soma_id: int | None = None  # segment id after the graph cut, as the C++ --soma-id
     spine_max_faces: int | None = None
     spine_max_area_fraction: float = M.DEFAULT_SPINE_MAX_AREA_FRACTION
+    spine_max_length: float | None = M.DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII  # in soma radii; None = no limit
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
     merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
@@ -76,6 +77,7 @@ class PartitionOptions:
             min_spine_faces=self.min_spine_faces,
             spine_max_area_fraction=self.spine_max_area_fraction,
             spine_max_faces=self.spine_max_faces,
+            spine_max_length_soma_radii=self.spine_max_length,
         )
 
 
@@ -108,6 +110,7 @@ class PartitionResult:
     checks: CheckReport | None = None
     log: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
+    mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
 
     def run_checks(self) -> CheckReport:
         self.checks = check_partition(
@@ -116,6 +119,7 @@ class PartitionResult:
             [j.to_record() for j in self.junctions],
             self.input_volume,
         )
+        self.checks.warnings = [_warning_text(w) for w in self.mixed_part_warnings]
         return self.checks
 
     def save(self, out_dir: str | os.PathLike) -> Path:
@@ -180,6 +184,8 @@ class PartitionResult:
         if self.checks is not None:
             lines.append(f"checks {'PASS' if self.checks.ok else 'FAIL'}: {self.checks.summary()}")
             lines += [f"  {f}" for f in self.checks.failures]
+        lines.append(f"mixed_part_warnings {len(self.mixed_part_warnings)} (possible mixed parts; not failures)")
+        lines += [f"  {_warning_text(w)}" for w in self.mixed_part_warnings]
         lines.append("")
         lines.append("# part label faces volume")
         for p in self.parts:
@@ -276,6 +282,11 @@ def partition_mesh(
         parts=len(tree.kinds),
         part_labels=dict(_count(tree.kinds)),
         attachment_rule=tree.attachment_rule,
+        spine_rule=(f"median SDF < p{opts.spine_sdf_percentile:g} of part medians, area <= "
+                    f"{opts.spine_max_area_fraction:g} of the surface, >= {opts.min_spine_faces} faces"
+                    + (f", length <= {opts.spine_max_length:g} soma radii ({reg.spine_max_length:.6g})"
+                       if reg.spine_max_length is not None else "")),
+        too_long_for_spine=reg.too_long_for_spine,
     )
     for case in reg.cases:
         log.setdefault("handle_cases", []).append(case)
@@ -309,12 +320,27 @@ def partition_mesh(
     face_parts = _labels_on_input(state, len(faces))
     done()
 
+    done = stage("mixed")
+    from .mixed import detect_mixed_parts
+
+    attach = {j.parts[1]: j.parts[0] for j in junctions if j.kind == "attachment"}
+    edge_vol = getattr(state, "edge_volumes", None)
+    mixed = detect_mixed_parts(state.vertices, state.faces, state.labels, face_sdf, tree.kinds, attach,
+                               np.stack([vertices.min(0), vertices.max(0)]), edge_volumes=edge_vol,
+                               volumes={p.id: p.volume for p in parts} if edge_vol else None)
+    log["mixed_part_rules"] = dict(_count(w["signal"] for w in mixed))
+    done()
+
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
-                             log=log, timings=timings)
+                             log=log, timings=timings, mixed_part_warnings=mixed)
     done = stage("checks")
     result.run_checks()
     done()
     return result
+
+
+def _warning_text(w: dict) -> str:
+    return f"part {w['part']} ({w['label']}) {w['signal']}: {w['detail']}"
 
 
 def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> list[Junction]:
@@ -327,6 +353,7 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> 
     if opts.cut_mode == "plane":
         volumes = _closed_part_volumes(state, specs, len(tree.kinds))
         reference = dict(volumes)  # edge-mode volumes: plane cuts may change each by at most 25% in total
+        state.edge_volumes = reference
         for jid, spec in enumerate(specs):
             # Earlier cuts never move this loop: a cut touching another part's
             # vertices, or another loop of its own pair, is rejected.

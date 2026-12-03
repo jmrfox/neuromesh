@@ -34,7 +34,11 @@ DEFAULT_MIN_SPINE_FACES = 10
 DEFAULT_BRIDGE_MAX_FACES = 250
 DEFAULT_SPINE_SDF_PERCENTILE = 80.0
 DEFAULT_MAX_PASSES = 64
-DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025  # a spine has at most 2.5% of the cell's surface
+DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025
+# A spine is at most this long (extent along its principal axis) in soma radii,
+# the soma radius being sqrt(soma surface area / 4 pi).  Longer thin parts are
+# processes, so dendrite (README / D-10).
+DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII = 1.5  # a spine has at most 2.5% of the cell's surface
 
 
 @dataclass
@@ -513,6 +517,10 @@ class _Regularizer:
         rule = self.rule
         thr = compute_percentile(med.tolist(), rule.spine_sdf_percentile)
         total = float(self.face_areas.sum())
+        max_len = None
+        if rule.spine_max_length_soma_radii is not None and self.vertices is not None:
+            max_len = rule.spine_max_length_soma_radii * float(np.sqrt(area[self.soma] / (4 * np.pi)))
+        too_long = 0
         out = []
         for i in range(n):
             if i == self.soma:
@@ -526,11 +534,32 @@ class _Regularizer:
                 and area[i] <= rule.spine_max_area_fraction * total
                 and (rule.spine_max_faces is None or cnt[i] <= rule.spine_max_faces)
             ):
-                out.append(SPINE)
+                if max_len is not None and self._length(i) > max_len:
+                    too_long += 1
+                    out.append(DENDRITE)
+                else:
+                    out.append(SPINE)
             else:
                 out.append(DENDRITE)
+        self.report.too_long_for_spine = too_long
+        self.report.spine_max_length = max_len
         self.spine_threshold = thr
         return out
+
+    def _length(self, i: int) -> float:
+        """Extent of part i along its principal axis (cached per face set)."""
+        faces = np.flatnonzero(self.labels == i)
+        key = (i, len(faces), int(faces[0]) if len(faces) else -1, int(faces[-1]) if len(faces) else -1)
+        cache = self.__dict__.setdefault("_length_cache", {})
+        if key not in cache:
+            v = self.vertices[np.unique(self.faces[faces])]
+            v = v - v.mean(axis=0)
+            if len(v) < 3:
+                cache[key] = 0.0
+            else:
+                axis = np.linalg.eigh(np.cov(v.T))[1][:, -1]
+                cache[key] = float(np.ptp(v @ axis))
+        return cache[key]
 
     def _adjacency(self):
         pairs, counts = _boundary_pairs(self.labels, self.twin)
@@ -767,6 +796,7 @@ class KindRule:
     min_spine_faces: int = DEFAULT_MIN_SPINE_FACES
     spine_max_area_fraction: float = DEFAULT_SPINE_MAX_AREA_FRACTION
     spine_max_faces: int | None = None
+    spine_max_length_soma_radii: float | None = DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII
 
 
 @dataclass
@@ -776,6 +806,8 @@ class RegularizeReport:
     triple_fixes: int = 0
     spines_relabelled_dendrite: int = 0
     dendrites_relabelled_spine: int = 0
+    too_long_for_spine: int = 0  # thin, small parts labelled dendrite by the length limit
+    spine_max_length: float | None = None  # the limit, in mesh units
     merges: list[tuple[int, int, str]] = field(default_factory=list)
     cases: list[dict] = field(default_factory=list)
     iterations: int = 0

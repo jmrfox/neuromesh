@@ -71,11 +71,14 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--spine-max-area-fraction", type=float, default=M.DEFAULT_SPINE_MAX_AREA_FRACTION,
                     help="a spine has at most this fraction of the cell's surface area")
     mg.add_argument("--spine-max-faces", type=int, default=None, help="optional face-count cap for spines")
+    mg.add_argument("--spine-max-length", type=float, default=1.5,
+                    help="longest spine, as its extent along its principal axis in soma radii "
+                    "(sqrt(soma area / 4 pi)); longer thin parts are dendrite. 0 turns the limit off")
     mg.add_argument("--keep-dents", dest="merge_dents", action="store_false",
                     help="keep leaf parts that are flat or concave patches (non-positive closed volume) "
                     "instead of merging them into their neighbour (merging is the default); such parts fail R3%(default).0s")
     mg.add_argument("--leaf-stub-into-soma", action="store_true",
-                    help="C++ behaviour: merge small thick leaves into the soma (default: keep them)")
+                    help="C++ behaviour: merge small thick leaves into the soma (default: keep them)%(default).0s")
 
     ct = p.add_argument_group("cuts")
     ct.add_argument("--plane-band", type=float, default=2.0,
@@ -110,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         min_faces=args.min_faces, min_spine_faces=args.min_spine_faces, bridge_max_faces=args.bridge_max_faces,
         spine_sdf_percentile=args.spine_sdf_percentile, max_passes=args.max_passes, soma_id=args.soma_id,
         soma_rule=args.soma_rule, spine_max_area_fraction=args.spine_max_area_fraction,
-        spine_max_faces=args.spine_max_faces, leaf_stub_into_soma=args.leaf_stub_into_soma,
+        spine_max_faces=args.spine_max_faces,
+        spine_max_length=args.spine_max_length or None, leaf_stub_into_soma=args.leaf_stub_into_soma,
         merge_dents=args.merge_dents,
         plane_band=args.plane_band, check_caps=args.check_caps,
     )

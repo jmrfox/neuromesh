@@ -55,3 +55,30 @@ def test_cli_seg_file_needs_sdf(synthetic, tmp_path, capsys):
 
     write_seg(seg, [0] * len(synthetic.mesh.faces))
     assert main(["--input", str(path), "--output-dir", str(tmp_path / "o"), "--seg-file", str(seg), "--quiet"]) == 2
+
+
+def test_cli_missing_input_exits_2(tmp_path, capsys):
+    code = main(["--input", str(tmp_path / "nope.obj"), "--output-dir", str(tmp_path / "out")])
+    assert code == 2
+    assert "file not found" in capsys.readouterr().err
+
+
+def test_cli_unreadable_input_exits_2(tmp_path, capsys):
+    bad = tmp_path / "bad.obj"
+    bad.write_bytes(b"\x00\x01 not a mesh \xff")
+    code = main(["--input", str(bad), "--output-dir", str(tmp_path / "out")])
+    assert code == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_load_mesh_missing_raises_input_mesh_error(tmp_path):
+    from neuromesh.partition import InputMeshError, load_mesh
+
+    with pytest.raises(InputMeshError):
+        load_mesh(tmp_path / "nope.obj")
+
+
+def test_no_postprocess_help_has_no_misleading_default():
+    text = " ".join(build_parser().format_help().split())
+    assert "default: True" not in text  # store_false flags (e.g. --no-postprocess) would show it
+    assert "(default: keep them) (default" not in text
