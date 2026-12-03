@@ -45,14 +45,20 @@ def _edge_counts(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
 def _components(faces: np.ndarray, n_vertices: int) -> tuple[int, np.ndarray]:
-    """Vertex-connected components of faces (robust even for non-manifold input)."""
+    """Edge-connected components of faces.
+
+    Faces that only touch at a vertex count as separate pieces: parts are
+    joined through shared edges, so a bowtie vertex cannot hold a cell together.
+    Works for non-manifold input too (any shared edge connects).
+    """
     import scipy.sparse as sp
 
     f = np.asarray(faces)
-    rows = np.repeat(np.arange(len(f)), 3)
-    inc = sp.csr_matrix((np.ones(len(rows)), (rows, f.reshape(-1))), shape=(len(f), n_vertices))
-    ff = inc @ inc.T
-    return connected_components(ff, directed=False)
+    _, _, inverse = _edge_counts(f)
+    face_of = np.repeat(np.arange(len(f)), 3)
+    n_edges = int(inverse.max()) + 1 if len(inverse) else 0
+    inc = sp.csr_matrix((np.ones(len(inverse)), (face_of, inverse)), shape=(len(f), n_edges))
+    return connected_components(inc @ inc.T, directed=False)
 
 
 def _keep_faces(mesh: trimesh.Trimesh, keep: np.ndarray) -> trimesh.Trimesh:

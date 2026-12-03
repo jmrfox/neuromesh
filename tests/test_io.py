@@ -77,3 +77,13 @@ def test_obj_coordinates_roundtrip_exactly(tmp_path):
     back = trimesh.load(tmp_path / "x.obj", process=False)
     assert np.array_equal(np.asarray(back.vertices), v)
     assert np.array_equal(np.asarray(back.faces), f)
+
+
+def test_pieces_touching_at_one_vertex_are_two_pieces():
+    a = trimesh.creation.icosphere(1)
+    top = a.vertices[:, 2].argmax()
+    # point-reflect a through its top vertex: the copy touches a only at that vertex
+    b = trimesh.Trimesh(-a.vertices + 2 * a.vertices[top], a.faces[:, ::-1], process=False)
+    both = trimesh.util.concatenate([a, b])
+    with pytest.raises(InputMeshError, match="2 connected pieces"):
+        validate_mesh(both)
