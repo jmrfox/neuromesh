@@ -82,8 +82,11 @@ merging a spine into its neighbour:
 
 - **Attachment junctions form a tree rooted at the soma (R7).** Every part except the soma has exactly one: its
   connection toward the soma.
-- **A spine's attachment is its neck:** of all the loops the spine shares with its neighbours, the one with the
-  **smallest cap area**. Ties go to the lowest median SDF of the spine faces on the loop.
+- **A spine's parent is the neighbour it shares the most boundary with** (summed loop lengths), and its
+  attachment is the loop to that neighbour with the **smallest cap area**: its neck. Ties go to the lowest median
+  SDF of the spine faces on the loop. (For a one-piece spine this is the neck. Once D-15 joins a thick foot, neck
+  and head into one part, the neck is inside the part and the foot's base is the widest contact, so a head that
+  merely touches another dendrite does not become the attachment.)
 - **Every other shared loop is a `contact` junction.** It has the same identical, oppositely oriented cap on both
   parts and the full record, but is not part of the tree. `partition_log.txt` and `CheckReport.contacts` give
   the count.
@@ -106,7 +109,9 @@ spine's base reads as thick as the soma:
 - **dendrite**: a *process*, i.e. a part too big or too long to be a spine: more than `--spine-max-area-fraction`
   (default 2.5%) of the cell's surface, or longer than `--spine-max-length` soma radii (default 1.5; length is the
   extent along the principal axis, the soma radius is sqrt(soma area / 4π); 0 turns the limit off). Every part on
-  the path from the soma to a process is dendrite too, so a dendrite may come out as a chain of pieces (D-8).
+  the **widest path** from the soma to a process is dendrite too, so a dendrite may come out as a chain of pieces
+  (D-8). The widest path maximizes the narrowest shared boundary (in mesh edges) along the way (ties: fewer parts),
+  so a dendrite's trunk wins over a spine whose narrow neck happens to touch both the soma and the trunk.
   Dendrites cut at the field-of-view edge are processes by size. The soma radius comes from the soma part's own
   surface, so on a cell whose soma is split into many small pieces the length limit gets shorter; set
   `--spine-max-length` if needed.
@@ -115,9 +120,16 @@ spine's base reads as thick as the soma:
   head segmented apart are joined. If a group as a whole is bigger or longer than the limits above, it is dendrite
   instead (e.g. a thin side branch reaching the field-of-view edge).
 - **Spine size threshold (D-16).** A spine smaller than `--spine-min-area-fraction` of the surface (default
-  0.0002 = 0.02%) joins the soma or dendrite it attaches to (through its neck, the smallest shared loop). Each
+  0.0002 = 0.02%) joins the soma or dendrite it attaches to (its parent, as above). Each
   merge is logged as `spine_below_min_area` with its location. 0 turns this off.
-- The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts.
+  A small spine with a tunnel is kept, so the tunnel stays inside a spine (D-9): one with more than one boundary
+  loop (a tunnel or a contact), a handle spine, or one whose own surface has a handle. Each is logged once as
+  `spine_below_min_area_kept` with the reason.
+- The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
+  `no_tunnel_moved` fails if the D-16 merges raised the genus of a soma or dendrite part's surface. (An absolute
+  "soma and dendrites have genus 0" check is not possible: the input meshes have tunnels of their own. The
+  simplified mesh has genus 127, and its soma and dendrite surfaces already have genus 1 to 5.)
+- `too_long_for_spine` in the log counts the parts and spine groups that the length limit alone made dendrite.
 
 `--label-rule sdf --spine-min-area-fraction 0` restores the rule of PR #1: a spine is thin (median SDF below the `--spine-sdf-percentile` of
 part medians), small, at least `--min-spine-faces` faces and short. That rule calls thick spine bases on the soma
@@ -181,6 +193,8 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
    - R7: the attachments form a tree rooted at the soma, and each one's first part is the one nearer the soma.
    - D-15 (`spines_separate`): no junction joins two spine parts (`check_output_dir` reads the labels from
      `parts.json`).
+   - D-16 (`no_tunnel_moved`): small-spine merges added no tunnel to a soma or dendrite part. This one runs on the
+     result only: saved files don't record merges.
 
 ## Tests
 
