@@ -175,3 +175,21 @@ def check_partition(
         rep.r7_tree = False
         rep.failures.append("R7: junction graph is not connected")
     return rep
+
+
+def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:
+    """Re-run R3-R7 on a saved partition, reading the files back from disk."""
+    import json
+    from pathlib import Path
+
+    import trimesh
+
+    out = Path(out_dir)
+    parts = json.loads((out / "parts.json").read_text())
+    junctions = json.loads((out / "junctions.json").read_text())["junctions"]
+    meshes, caps = [], []
+    for rec in sorted(parts["parts"], key=lambda r: r["id"]):
+        m = trimesh.load(out / rec["file"], process=False)
+        meshes.append((np.asarray(m.vertices), np.asarray(m.faces)))
+        caps.append({c["junction"]: (c["first_face"], c["face_count"]) for c in rec["caps"]})
+    return check_partition(meshes, caps, junctions, parts["input_volume"], volume_tolerance)

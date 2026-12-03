@@ -145,7 +145,9 @@ def raw_sdf(
     centers = tri.mean(axis=1)
     nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     nlen = np.linalg.norm(nrm, axis=1)
-    nrm = nrm / np.where(nlen > 0, nlen, 1.0)[:, None]
+    degenerate = nlen <= 0
+    nrm = nrm / np.where(degenerate, 1.0, nlen)[:, None]
+    nrm[degenerate] = [0.0, 0.0, 1.0]  # placeholder; these faces get no value (filled later)
     inward = -nrm
     # Per-face tangent basis.
     a = np.where(np.abs(inward[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
@@ -179,6 +181,7 @@ def raw_sdf(
         hit_n = nrm[np.maximum(fid, 0)]
         acute = np.einsum("krj,krj->kr", dirs, hit_n) > 0
         ok = (fid >= 0) & acute & (fid != np.arange(sl.start, sl.stop)[:, None]) & np.isfinite(t)
+        ok &= ~degenerate[sl, None] & ~degenerate[np.maximum(fid, 0)]
         out[sl] = _robust_mean(np.where(ok, t, np.nan), samples[:, 2])
     return out, caster.engine
 

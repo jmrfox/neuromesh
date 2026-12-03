@@ -110,8 +110,6 @@ def _drop_nonmanifold(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, int]:
         pinch = u[c > 1]
         if len(pinch):
             bad_face |= np.isin(faces, pinch).any(axis=1)
-    # Degenerate (zero-area) faces.
-    bad_face |= mesh.area_faces <= 0
     if not bad_face.any():
         return mesh, 0
     return _keep_faces(mesh, ~bad_face), int(bad_face.sum())
@@ -120,10 +118,14 @@ def _drop_nonmanifold(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, int]:
 def repair_mesh(mesh: trimesh.Trimesh, report: InputReport, max_rounds: int = 10) -> trimesh.Trimesh:
     """Best-effort repair: drop non-manifold faces, keep the largest piece, fill holes."""
     m = mesh
-    for _ in range(max_rounds):
-        m.merge_vertices()
+    for _ in range(max_rounds + 1):
+        # Re-merge first and test after merging, so the result is stable under
+        # the vertex merge that validation (and trimesh loading) applies.
+        m = trimesh.Trimesh(m.vertices, m.faces, process=True)
         m.update_faces(m.unique_faces())
         m.remove_unreferenced_vertices()
+        if m.is_watertight and m.is_winding_consistent and _components(m.faces, len(m.vertices))[0] == 1:
+            break
         m, dropped = _drop_nonmanifold(m)
         report.faces_dropped += dropped
         m, n_comp, dropped = _largest_component(m)
@@ -135,8 +137,6 @@ def repair_mesh(mesh: trimesh.Trimesh, report: InputReport, max_rounds: int = 10
         except NonSimpleLoopError:
             continue  # the next round drops the faces around the pinch
         report.holes_filled += filled
-        if m.is_watertight:
-            break
     trimesh.repair.fix_winding(m)
     report.repaired = True
     return m
@@ -156,8 +156,8 @@ def validate_mesh(
     removes non-manifold faces and fills holes.  An inside-out mesh is flipped.
     """
     report = InputReport(source=source)
+    # Zero-area faces are kept: they can be needed to keep the surface closed.
     m = trimesh.Trimesh(np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces), process=True)
-    m.update_faces(m.nondegenerate_faces())
     m.remove_unreferenced_vertices()
     n_comp, _ = _components(m.faces, len(m.vertices))
     report.components = n_comp

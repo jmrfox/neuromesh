@@ -128,7 +128,9 @@ class PartitionResult:
                     for j, (s, k) in sorted(p.caps.items())
                 ],
             })
-        (out / "parts.json").write_text(json.dumps({"parts": records}, indent=2))
+        (out / "parts.json").write_text(
+            json.dumps({"input_volume": float(self.input_volume), "parts": records}, indent=2)
+        )
         (out / "junctions.json").write_text(
             json.dumps({"junctions": [j.to_record() for j in self.junctions]}, indent=2)
         )
