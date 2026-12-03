@@ -174,35 +174,99 @@ def _reuses_mesh_edge(state: MeshState, lv: np.ndarray, tris: np.ndarray) -> boo
 
 
 def count_cap_surface_hits(junctions: list[Junction], state: MeshState, caster=None) -> None:
-    """Flag cap diagonals (cap edges not on the loop) that pass through the surface."""
+    """Count places where the surface passes through a cap (``cap_surface_hits``).
+
+    - Plane caps: exact test.  A face that does not touch the loop and strictly
+      straddles the cap plane crosses it along a segment; each such face whose
+      segment lies inside the cap polygon is a hit (the surface pokes through).
+    - Edge caps: each cap diagonal (cap edge not on the loop) is cast against the
+      surface.  Hits on faces sharing a loop vertex, or within a small tolerance
+      of the loop, are ignored: those are the surface meeting the cap at its rim.
+    """
+    from .polygon import plane_basis
     from .sdf import RayCaster
 
-    caster = caster or RayCaster(state.vertices, state.faces)
+    V, F = state.vertices, state.faces
+    caster_ = None
     for j in junctions:
+        lv = np.asarray(j.loop_vertices)
+        loop_set = np.zeros(len(V), dtype=bool)
+        loop_set[lv] = True
+        touches_loop = loop_set[F].any(axis=1)
+        perim = float(np.linalg.norm(V[lv] - V[np.roll(lv, -1)], axis=1).sum())
+        tol = 1e-3 * perim / max(len(lv), 1)  # ~1e-3 mean loop edge
+        if j.mode == "plane":
+            x, n = np.asarray(j.point), np.asarray(j.normal)
+            u, w = plane_basis(n)
+            poly = np.stack([(V[lv] - x) @ u, (V[lv] - x) @ w], axis=1)
+            radius = float(np.linalg.norm(V[lv] - x, axis=1).max())
+            sv = (V - x) @ n
+            fs = sv[F]
+            cand = (fs.min(1) < -tol) & (fs.max(1) > tol) & ~touches_loop
+            if cand.any():
+                cent = V[F[cand]].mean(1)
+                near = np.linalg.norm(cent - x, axis=1) < radius * 1.5
+                cand_idx = np.flatnonzero(cand)[near]
+            else:
+                cand_idx = np.zeros(0, dtype=np.int64)
+            hits = 0
+            for f in cand_idx.tolist():
+                tri, st = V[F[f]], fs[f]
+                pts = []
+                for a, b in ((0, 1), (1, 2), (2, 0)):
+                    if st[a] * st[b] < 0:
+                        t = st[a] / (st[a] - st[b])
+                        q = tri[a] + t * (tri[b] - tri[a]) - x
+                        pts.append((q @ u, q @ w))
+                if any(_inside_away_from_rim(np.array(q), poly, tol) for q in pts):
+                    hits += 1
+            j.cap_surface_hits = hits
+            continue
         t = j.cap_triangles
         e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
         e = np.unique(np.sort(e, axis=1), axis=0)
-        loop_e = np.sort(np.stack([j.loop_vertices, np.roll(j.loop_vertices, -1)], axis=1), axis=1)
-        nv = np.int64(len(state.vertices))
+        loop_e = np.sort(np.stack([lv, np.roll(lv, -1)], axis=1), axis=1)
+        nv = np.int64(len(V))
         is_loop = np.isin(e[:, 0] * nv + e[:, 1], loop_e[:, 0] * nv + loop_e[:, 1])
         diag = e[~is_loop]
         if len(diag) == 0:
+            j.cap_surface_hits = 0
             continue
-        a = state.vertices[diag[:, 0]]
-        b = state.vertices[diag[:, 1]]
-        d = b - a
+        caster_ = caster_ or caster or RayCaster(V, F)
+        a = V[diag[:, 0]]
+        d = V[diag[:, 1]] - a
         length = np.linalg.norm(d, axis=1)
         ok = length > 0
-        a, d, length, diag = a[ok], d[ok] / length[ok, None], length[ok], diag[ok]
-        # Ignore the 2% at each end, where the diagonal meets the surface anyway.
-        start = 0.02 * length
-        t_hit, fid = caster.first_hit(a + start[:, None] * d, d)
+        a, d, length = a[ok], d[ok] / length[ok, None], length[ok]
+        start = 0.02 * length  # skip the ends, where the diagonal meets the rim
+        t_hit, fid = caster_.first_hit(a + start[:, None] * d, d)
         hit = (fid >= 0) & (t_hit < 0.96 * length)
         if hit.any():
-            fv = state.faces[np.maximum(fid, 0)]
-            touches = (fv == diag[:, :1]).any(1) | (fv == diag[:, 1:]).any(1)
-            hit &= ~touches
+            hit &= ~touches_loop[np.maximum(fid, 0)]
+        if hit.any():
+            pts = a + (start + t_hit)[:, None] * d
+            for k in np.flatnonzero(hit):
+                if _distance_to_polyline(pts[k], V[lv]) < tol:
+                    hit[k] = False
         j.cap_surface_hits = int(hit.sum())
+
+
+def _distance_to_polyline(p: np.ndarray, loop: np.ndarray) -> float:
+    a, b = loop, np.roll(loop, -1, axis=0)
+    ab = b - a
+    t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-300), 0, 1)
+    return float(np.linalg.norm(a + t[:, None] * ab - p, axis=1).min())
+
+
+def _inside_away_from_rim(q: np.ndarray, poly: np.ndarray, tol: float) -> bool:
+    from .checks import point_in_polygon_2d
+
+    a, b = poly, np.roll(poly, -1, axis=0)
+    ab = b - a
+    t = np.clip(np.einsum("ij,ij->i", q - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-300), 0, 1)
+    if np.linalg.norm(a + t[:, None] * ab - q, axis=1).min() < tol:
+        return False
+    return point_in_polygon_2d(q, poly)
 
 
 def assemble_parts(state: MeshState, junctions: list[Junction], n_parts: int):
