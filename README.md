@@ -127,8 +127,17 @@ spine's base reads as thick as the soma:
   A small spine with a tunnel is kept, so the tunnel stays inside a spine (D-9): one with more than one boundary
   loop (a tunnel or a contact), a handle spine, or one whose own surface has a handle. Each is logged once as
   `spine_below_min_area_kept` with the reason.
+- **Field-of-view end caps (D-20, off by default).** A dendrite cut off where the imaging data ends has a flat,
+  non-physical cap, and the SDF along the cap's rim is often low enough that a piece of the rim is labelled spine.
+  `--fov-box auto` (the mesh bounding box) or `--fov-box x0,y0,z0,x1,y1,z1` turns on a fix: a spine that reaches
+  the box (within `--fov-margin`, default 1% of the box's largest side) and has **no neck** joins the part it
+  attaches to, logged as `fov_cap_merged` with its location. No neck means its opening onto its parent (taken as a
+  circle as long as that loop, since the loop bends around the cap's rim) is at least half its own surface: no
+  deeper than a hemisphere, a lid rather than a protrusion (a real spine's neck opening is a few % of its surface,
+  also when the box cuts its head). Spines with a tunnel are kept as in D-16
+  (`fov_cap_kept`), and `no_tunnel_moved` covers these merges too.
 - The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
-  `no_tunnel_moved` fails if the D-16 merges raised the genus of a soma or dendrite part's surface. It compares
+  `no_tunnel_moved` fails if the D-16 or D-20 merges raised the genus of a soma or dendrite part's surface. It compares
   each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already
   hold tunnels: on `cell_wrapped_simplified_1cc.obj` they carry 15 in six parts (genus 1, 1, 2, 3, 3 and 5; the soma has none),
   mostly thin and at spine feet. That is spine tissue left inside dendrites, reported as a `tunnel_in_non_spine`
@@ -200,7 +209,7 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
    - R7: the attachments form a tree rooted at the soma, and each one's first part is the one nearer the soma.
    - D-15 (`spines_separate`): no junction joins two spine parts (`check_output_dir` reads the labels from
      `parts.json`).
-   - D-16 (`no_tunnel_moved`): small-spine merges added no tunnel to a soma or dendrite part. This one runs on the
+   - D-16 (`no_tunnel_moved`): small-spine (and D-20 field-of-view cap) merges added no tunnel to a soma or dendrite part. This one runs on the
      result only: saved files don't record merges.
 
 ## Tests

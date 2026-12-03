@@ -42,6 +42,14 @@ DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII = 1.5
 # D-16: a spine (after its chunks are merged) smaller than this fraction of the cell's surface
 # joins the soma or dendrite it attaches to.  0 turns it off.
 DEFAULT_SPINE_MIN_AREA_FRACTION = 0.0002
+# D-20: field-of-view (FOV) end caps.  A spine that reaches the FOV box (within this fraction of
+# the box's largest side) and whose opening onto its parent is at least FOV_CAP_MIN_OPENING of
+# its own surface is a rim piece of a dendrite's flat cut end, not a protrusion: it joins its
+# parent.  The opening is the area of a circle as long as the attachment loop (a loop bent
+# around the cap's rim would shrink a flat-area estimate).  0.5 is a hemisphere: a part no
+# deeper than a hemisphere over its opening is a lid; a spine's neck opening is a few %.
+DEFAULT_FOV_MARGIN = 0.01
+FOV_CAP_MIN_OPENING = 0.5
 LABEL_RULES = ("structure", "sdf")
 
 
@@ -351,7 +359,14 @@ class _Regularizer:
         self.merge_dents = merge_dents and vertices is not None
         self.spine_threshold = 0.0
         self._reported: set = set()
-        self.small_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces D-16 moved into a parent
+        self.small_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces D-16/D-20 moved into a parent
+        self.fov_box = None
+        if rule.fov_box is not None and self.vertices is not None:
+            if isinstance(rule.fov_box, str) and rule.fov_box != "auto":
+                raise ValueError(f"fov_box must be None, 'auto' or (2, 3) corners, got {rule.fov_box!r}")
+            box = (np.array([self.vertices.min(0), self.vertices.max(0)]) if isinstance(rule.fov_box, str)
+                   else np.asarray(rule.fov_box, dtype=np.float64).reshape(2, 3))
+            self.fov_box = (box, rule.fov_margin * float(np.ptp(box, axis=0).max()))
 
     # -- helpers ----------------------------------------------------------------
 
@@ -768,20 +783,7 @@ class _Regularizer:
         did = False
         for part, ls in sorted(per_part.items()):
             sel = self.labels == part
-            reason = None
-            if len(ls) > 1:
-                reason = f"{len(ls)} boundary loops (tunnel or contact)"
-            elif self.forced_spine[sel].mean() > 0.5:
-                reason = "handle spine"
-            else:
-                g = patch_genus(self.faces[sel])
-                if g > 0:
-                    reason = f"its surface has genus {g}"
-            if reason is not None:
-                key = ("small_kept", tuple(np.flatnonzero(sel)[:3].tolist()), int(sel.sum()))
-                if key not in self._reported:
-                    self._reported.add(key)
-                    self._case("spine_below_min_area_kept", part, ls[0][0], reason=reason)
+            if self._keep_for_tunnel(part, sel, ls, "spine_below_min_area_kept"):
                 continue
             target = attachment_neighbour([(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls])[0]
             if kinds[target] == SPINE:
@@ -789,6 +791,58 @@ class _Regularizer:
             self._case("spine_below_min_area", part, target)
             self.small_spine_faces[sel] = True
             self.merge(part, target, "spine_below_min_area")
+            did = True
+        return did
+
+    def _keep_for_tunnel(self, part, sel, ls, kind) -> bool:
+        """A spine with a tunnel stays a spine (D-9): more than one boundary loop, a
+        handle spine, or a surface with genus > 0.  Logged once as ``kind`` with the reason."""
+        reason = None
+        if len(ls) > 1:
+            reason = f"{len(ls)} boundary loops (tunnel or contact)"
+        elif self.forced_spine[sel].mean() > 0.5:
+            reason = "handle spine"
+        else:
+            g = patch_genus(self.faces[sel])
+            if g > 0:
+                reason = f"its surface has genus {g}"
+        if reason is None:
+            return False
+        key = (kind, tuple(np.flatnonzero(sel)[:3].tolist()), int(sel.sum()))
+        if key not in self._reported:
+            self._reported.add(key)
+            self._case(kind, part, ls[0][0], reason=reason)
+        return True
+
+    def merge_fov_caps(self, loops, kinds) -> bool:
+        """D-20 (only with ``fov_box``): a spine that reaches the field-of-view box and has no
+        neck is a rim piece of a dendrite's flat cut end (low SDF along the cap's rim), so it
+        joins its parent.  No neck: a circle as long as its attachment loop has at least
+        ``FOV_CAP_MIN_OPENING`` of its surface area (0.5: no deeper than a hemisphere).  Spines with a tunnel are kept, as in D-16."""
+        if self.fov_box is None:
+            return False
+        (lo, hi), tol = self.fov_box
+        per_part: dict[int, list] = defaultdict(list)
+        for part, loop, nb in loops:
+            if kinds[part] == SPINE:
+                per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
+        did = False
+        for part, ls in sorted(per_part.items()):
+            sel = self.labels == part
+            v = self.vertices[np.unique(self.faces[sel])]
+            if np.minimum(v - lo, hi - v).min() > tol:
+                continue  # does not reach the box
+            cands = [(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls]
+            target, k = attachment_neighbour(cands)
+            lv = ls[k][2]
+            length = float(np.linalg.norm(self.vertices[lv] - self.vertices[np.roll(lv, 1)], axis=1).sum())
+            if length**2 / (4 * np.pi) < FOV_CAP_MIN_OPENING * float(self.face_areas[sel].sum()):
+                continue  # has a neck: a protrusion
+            if kinds[target] == SPINE or self._keep_for_tunnel(part, sel, ls, "fov_cap_kept"):
+                continue
+            self._case("fov_cap_merged", part, target)
+            self.small_spine_faces[sel] = True
+            self.merge(part, target, "fov_cap")
             did = True
         return did
 
@@ -861,6 +915,8 @@ class _Regularizer:
             if self.fix_dendrite_cycles(kinds):
                 continue
             if self.merge_small_spines(loops, kinds):
+                continue
+            if self.merge_fov_caps(loops, kinds):
                 continue
             return self.labels, self.soma, kinds, loops
         raise RuntimeError("could not regularize part boundaries; try a larger lambda or min_faces")
@@ -1035,6 +1091,8 @@ class KindRule:
     spine_max_length_soma_radii: float | None = DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII
     spine_min_area_fraction: float = DEFAULT_SPINE_MIN_AREA_FRACTION  # D-16; 0 = off
     label_rule: str = "structure"  # D-15 rule, or "sdf": the thinness percentile rule of PR #1
+    fov_box: str | np.ndarray | None = None  # D-20: None = off, "auto" = mesh bounding box, or (2, 3) corners
+    fov_margin: float = DEFAULT_FOV_MARGIN  # of the box's largest side
 
 
 @dataclass

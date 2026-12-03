@@ -54,6 +54,8 @@ class PartitionOptions:
     spine_max_length: float | None = M.DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII  # in soma radii; None or <= 0 = no limit
     spine_min_area_fraction: float = M.DEFAULT_SPINE_MIN_AREA_FRACTION  # D-16: smaller spines join their parent
     label_rule: str = "structure"  # D-15 ("structure") or PR #1's thinness rule ("sdf")
+    fov_box: str | tuple | None = None  # D-20: "auto" (mesh bounding box) or (x0, y0, z0, x1, y1, z1); None = off
+    fov_margin: float = M.DEFAULT_FOV_MARGIN  # of the box's largest side
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
     merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
@@ -82,6 +84,8 @@ class PartitionOptions:
             spine_max_length_soma_radii=self.spine_max_length,
             spine_min_area_fraction=self.spine_min_area_fraction,
             label_rule=self.label_rule,
+            fov_box=self.fov_box,
+            fov_margin=self.fov_margin,
         )
 
 
@@ -296,7 +300,7 @@ def partition_mesh(
         too_long_for_spine=reg.too_long_for_spine,
     )
     for case in reg.cases:
-        key = "spine_merges" if case["kind"].startswith("spine_") else "handle_cases"
+        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
         log.setdefault(key, []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
     tunnels_moved = _tunnels_moved(faces, tree)
@@ -357,7 +361,7 @@ def partition_mesh(
 
 def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
     """Tunnels occur only in spines: a soma/dendrite part must not gain genus from the
-    spines D-16 merged into it.  Compares the genus of each such part's surface patch
+    spines D-16 (small) and D-20 (field-of-view caps) merged into it.  Compares the genus of each such part's surface patch
     with and without the merged-in faces.  (The input's own tunnels stay where they are:
     on real meshes the soma and dendrite patches already have genus > 0.)"""
     mask = tree.small_spine_faces
@@ -371,7 +375,7 @@ def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
         g_all = M.patch_genus(faces[sel])
         g_own = M.patch_genus(faces[sel & ~mask])
         if g_all > g_own:
-            out.append(f"D-16 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
+            out.append(f"D-16/D-20 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
     return out
 
 

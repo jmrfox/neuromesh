@@ -359,3 +359,67 @@ def test_patch_genus():
     assert patch_genus(touching) == 0
     holed_torus = trimesh.creation.torus(2, 0.5)
     assert patch_genus(holed_torus.faces[1:]) == 1  # a torus with one face removed
+
+
+def _fov_clipped():
+    """The synthetic neuron clipped by a field-of-view box: the +x dendrite is cut flat at
+    x = 18.5 (a flat end cap) and the box top z = 3.2 cuts the head of the spine at x = 17
+    (a real spine that reaches the box).  Segmented by hand: soma, dendrites, one part per
+    spine, and a rim piece of the +x dendrite's cut end (the flat cap above y = 0.3 and a
+    0.4-wide strip of the dendrite wall next to it), as a low SDF along the rim gives."""
+    pytest.importorskip("manifold3d")
+    import trimesh
+    from manifold3d import Manifold, Mesh
+
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron()
+    m = syn.mesh
+    body = Manifold(Mesh(vert_properties=np.asarray(m.vertices, np.float32), tri_verts=np.asarray(m.faces, np.uint32)))
+    lo, hi = np.array([-40.0, -10.0, -10.0]), np.array([18.5, 10.0, 3.2])
+    clipped = (body ^ Manifold.cube((hi - lo).tolist()).translate(lo.tolist())).refine_to_length(0.25).to_mesh()
+    mesh = trimesh.Trimesh(np.asarray(clipped.vert_properties)[:, :3], np.asarray(clipped.tri_verts), process=True)
+    c = mesh.triangles_center
+    rho_x = np.linalg.norm(c[:, 1:], axis=1)
+    seg = np.zeros(len(c), dtype=np.int64)
+    shaft = (np.abs(c[:, 0]) > 0.95 * syn.soma_radius) & (rho_x < 1.05 * syn.dendrite_radius)
+    seg[shaft & (c[:, 0] > 0)] = 1
+    seg[shaft & (c[:, 0] < 0)] = 2
+    spine = (np.abs(c[:, 0]) > syn.soma_radius) & (rho_x >= 1.05 * syn.dendrite_radius)
+    bases = np.array([s.base for s in syn.spines])
+    seg[spine] = 3 + np.argmin(np.linalg.norm(c[spine, None, :] - bases[None], axis=2), axis=1)
+    rim = 3 + len(bases)
+    seg[(seg == 1) & (c[:, 0] > 18.5 - 0.4) & (c[:, 1] > 0.3)] = rim
+    return syn, mesh, seg, rim
+
+
+@pytest.mark.parametrize("fov_box", [None, "auto"])
+def test_fov_cap_rim_piece_joins_its_dendrite(fov_box):
+    """D-20: with a field-of-view box, a spine-labelled rim piece of a dendrite's flat cut end
+    (it reaches the box and has no neck) joins the dendrite; a real spine whose head the box
+    cuts keeps its neck and stays a spine.  Off by default: the rim piece stays a spine."""
+    from neuromesh.partition.merge import KindRule, build_part_graph
+    from neuromesh.partition.topology import twin_halfedges
+
+    syn, mesh, seg, rim = _fov_clipped()
+    f = np.asarray(mesh.faces, dtype=np.int64)
+    v = np.asarray(mesh.vertices)
+    g = build_part_graph(v, f, twin_halfedges(f, len(v)), seg, 0, np.full(len(f), 0.5), mesh.area_faces,
+                         rule=KindRule(fov_box=fov_box), min_faces=10)
+
+    def part(s):
+        return np.bincount(g.labels[seg == s]).argmax()
+
+    dendrite = part(1)
+    clipped_spine = part(3 + 1)  # spine at x = 17, head cut by the box top
+    assert g.kinds[dendrite] == "dendrite"
+    assert g.kinds[clipped_spine] == "spine" and g.parent[clipped_spine] == dendrite
+    merged = [c for c in g.report.cases if c["kind"] == "fov_cap_merged"]
+    if fov_box is None:
+        assert g.kinds[part(rim)] == "spine" and not merged
+        assert Counter(g.kinds)["spine"] == 4
+    else:
+        assert part(rim) == dendrite
+        assert len(merged) == 1 and merged[0]["location"] is not None
+        assert Counter(g.kinds)["spine"] == 3
+        assert g.small_spine_faces[seg == rim].mean() > 0.9  # watched by no_tunnel_moved

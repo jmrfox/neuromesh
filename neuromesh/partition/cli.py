@@ -77,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--spine-min-area-fraction", type=float, default=M.DEFAULT_SPINE_MIN_AREA_FRACTION,
                     help="D-16: a spine smaller than this fraction of the cell's surface joins the soma or "
                     "dendrite it attaches to; 0 turns this off")
+    mg.add_argument("--fov-box", default=None, metavar="auto|x0,y0,z0,x1,y1,z1",
+                    help="field-of-view box (D-20; off by default): a spine that reaches it and has no neck "
+                         "(a rim piece of a dendrite's flat cut end) joins its dendrite; auto = mesh bounding box")
+    mg.add_argument("--fov-margin", type=float, default=M.DEFAULT_FOV_MARGIN,
+                    help="how near the FOV box counts as reaching it, as a fraction of its largest side")
     mg.add_argument("--label-rule", choices=list(M.LABEL_RULES), default="structure",
                     help="structure: dendrites are big processes and the path to them, every other connected "
                     "group of parts is one spine (D-15); sdf: the thinness-percentile rule of PR #1")
@@ -98,6 +103,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     log = (lambda *a: None) if args.quiet else (lambda *a: print("[neuromesh]", *a, flush=True))
     t0 = time.perf_counter()
+    fov_box = args.fov_box
+    if fov_box is not None and fov_box != "auto":
+        try:
+            fov_box = tuple(float(x) for x in fov_box.split(","))
+            assert len(fov_box) == 6
+        except (ValueError, AssertionError):
+            print("error: --fov-box takes auto or x0,y0,z0,x1,y1,z1", file=sys.stderr)
+            return 2
     try:
         mesh, report = load_mesh(args.input, repair=args.repair, keep_largest=args.keep_largest)
     except InputMeshError as exc:
@@ -123,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         spine_max_length=args.spine_max_length or None,
         spine_min_area_fraction=args.spine_min_area_fraction, label_rule=args.label_rule,
         leaf_stub_into_soma=args.leaf_stub_into_soma,
+        fov_box=fov_box, fov_margin=args.fov_margin,
         merge_dents=args.merge_dents,
         plane_band=args.plane_band, check_caps=args.check_caps,
     )
