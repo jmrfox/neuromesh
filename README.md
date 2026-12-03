@@ -1,2 +1,140 @@
 # neuromesh
-Neuron-centric mesh operations
+
+Neuron-centric mesh operations. The main tool, `neuromesh.partition`, splits a closed, single-piece neuron
+surface mesh into closed parts labelled **soma**, **dendrite** or **spine**. Each pair of parts that touch shares an
+identical flat (or edge-following) cap, and a junction record describes every cut, ready for a compartmental model
+such as NEURON.
+
+It is a pure-Python port and extension of the C++/CGAL tools in `neuromesh-cgal` (`mesh_segmentation`,
+`mesh_partition`). It needs no CGAL and runs on Windows, macOS and Linux.
+
+## Install
+
+```sh
+uv sync                    # runtime + dev tools (pytest, manifold3d, matplotlib)
+uv sync --extra open3d     # optional: Open3D as a fallback ray caster
+```
+
+Python 3.12+. Runtime dependencies are numpy, scipy, trimesh, scikit-learn, PyMaxflow, embreex (Embree ray casting)
+and mapbox-earcut, all installed from wheels.
+
+## Command line
+
+```sh
+uv run neuromesh-partition --input cell.obj --output-dir out/            # plane cuts (default)
+uv run neuromesh-partition --input cell.obj --output-dir out/ --cut-mode edge
+uv run neuromesh-partition --input raw.obj --output-dir out/ --repair    # open / non-manifold input
+```
+
+The flags keep the C++ names and defaults (`--rays`, `--cone-angle`, `--no-postprocess`, `--clusters`, `--lambda`,
+`--min-faces`, `--min-spine-faces`, `--bridge-max-faces`, `--spine-sdf-percentile`, `--max-passes`, `--soma-id`,
+`--allow-open`). `--sdf-file` / `--seg-file` read the C++ sidecar formats, so you can reuse SDF values or a
+segmentation from either implementation. `--write-sdf` saves ours. Run `neuromesh-partition --help` for the rest.
+The exit code is 0 when every check passes, 1 if a check fails, and 2 for unusable input.
+
+## Python
+
+```python
+from neuromesh.partition import load_mesh, partition_mesh
+
+mesh, report = load_mesh("cell.obj", repair=False)
+result = partition_mesh(mesh, cut_mode="plane")
+print(result.checks.summary())
+result.save("out/")
+```
+
+## Outputs
+
+| File | Contents |
+|---|---|
+| `parts/part_NNN_<label>.obj` | one closed, watertight mesh per part; part 0 is the soma |
+| `parts.json` | per part: id, label, file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
+| `junctions.json` | one record per cut (below) |
+| `segment.seg` | part id per input face (C++ `.seg` sidecar format) |
+| `partition_log.txt` | parameters, counts, merges by rule, handle cases, fallbacks, timings, check results |
+
+Junction record:
+
+| Field | Meaning |
+|---|---|
+| `id` | junction id |
+| `parts` | `[parent, child]`; the parent is nearer the soma |
+| `kind` | `"attachment"` or `"contact"` (see below) |
+| `point` | X: area centroid of the cap |
+| `normal` | unit cap normal, pointing from parent into child |
+| `area`, `equivalent_radius`, `perimeter` | cap area, `sqrt(area/π)`, loop length |
+| `mode` | `"plane"` or `"edge"` (the mode actually used for this junction) |
+| `planarity_rms` | RMS distance of the cap's loop from its best-fit plane (0 for plane cuts) |
+
+### Attachments and contacts (D-9)
+
+Real neuron meshes have tunnels (handles). In this data they occur only in spines: a spine head or neck touching
+its shaft a second time, typically a wrapping artifact. The soma and large processes never have them. A tunnel means
+two parts share more than one boundary loop, or the part graph has a cycle. The partition handles this without
+merging a spine into its neighbour:
+
+- **Attachment junctions form a tree rooted at the soma (R7).** Every part except the soma has exactly one: its
+  connection toward the soma.
+- **A spine's attachment is its neck:** of all the loops the spine shares with its neighbours, the one with the
+  **smallest cap area**. Ties go to the lowest median SDF of the spine faces on the loop.
+- **Every other shared loop is a `contact` junction.** It has the same identical, oppositely oriented cap on both
+  parts and the full record, but is not part of the tree. `partition_log.txt` and `CheckReport.contacts` give
+  the count.
+- **Spines are never merged into the soma or a dendrite because of a handle.** Spine-labelled pieces of one spine
+  split across a handle are merged into one spine.
+- **A handle or cycle through soma/dendrite parts only** is logged under `handle_cases` with the part ids and
+  location. If both parts are dendrite pieces, they are merged. Nothing is ever merged into the soma: a
+  soma–dendrite double loop stays a contact. A thin "spine" that is the only link to a dendrite piece is
+  relabelled dendrite.
+
+### Labels
+
+- **soma**: the segment with the largest area × median SDF (`--soma-rule faces` gives the C++ largest face count).
+- **spine**: thin (median SDF below the `--spine-sdf-percentile` of part medians), small (at most
+  `--spine-max-area-fraction`, default 2.5%, of the cell's surface) and at least `--min-spine-faces` faces.
+- **dendrite**: everything else. Long thin processes and dendrite pieces cut at the field-of-view edge are dendrite.
+
+The defaults lean toward more, anatomically pure parts (D-8): one dendrite may come out as a chain of several
+dendrite parts, but a part never mixes soma, dendrite and spine surface. Small thick leaves on the soma are not
+merged into it (D-10; `--leaf-stub-into-soma` restores the C++ behaviour).
+
+## How it works
+
+1. **Input checks (R1).** The mesh must be closed, edge-manifold, consistently wound and one edge-connected piece.
+   Inside-out meshes are flipped. `--repair` / `--keep-largest` fix common problems. Otherwise you get a clear
+   error.
+2. **SDF.** The shape-diameter function per face, ported from CGAL: 25 rays in a 120° cone, robust weighted
+   average, missing-value fill and bilateral smoothing, normalized to [0, 1]. Rays use Embree (Open3D fallback).
+3. **Segmentation.** Log-normalized SDF, a 3-cluster Gaussian mixture, then an alpha-expansion graph cut
+   (PyMaxflow) with CGAL's dihedral-angle smoothness term.
+4. **Merge.** A port of the C++ `segment_merge` rules (artifacts, bridges, leaf stubs; spines kept), followed by
+   boundary regularization: tooth smoothing, pinch and triple-junction fixes, and the D-9 handle rules above. The
+   result is that every shared boundary is a set of simple loops between exactly two parts.
+5. **Cuts.**
+   - **plane** (default): for each junction, fit a plane to the boundary loop, slide it along its normal if needed
+     (up to 1.5 loop radii into the child), trace its cross-section near the loop and move the boundary onto that
+     flat curve, splitting the triangles it crosses. The surface itself does not change.
+   - The cut falls back to **edge** mode for that junction (with `fallback_reason` in the log) if the
+     cross-section is not one simple closed curve that separates parent from child, would reach a third part or
+     another loop, or would make a part's volume non-positive.
+   - **edge**: the cap is the triangulated boundary loop as it is.
+   - In both modes each loop is triangulated once (earcut on the loop's plane, or a centroid fan if the
+     projection is not simple). The parent gets the triangles facing into the child, and the child gets them
+     reversed.
+6. **Checks (R3–R7)** run on every result and on saved files (`check_output_dir`):
+   - R3: every part is watertight, winding-consistent and one piece.
+   - R4: each cap is identical in both parts and faces opposite ways.
+   - R5: the junction records are complete.
+   - R6: the part volumes sum to the input volume within 0.5%. Shared caps cancel, so in practice the error is
+     about 1e-16.
+   - R7: the attachments form a tree rooted at the soma.
+
+## Tests
+
+```sh
+uv run pytest                  # synthetic neuron (manifold3d), both cut modes, handle spine, CLI, I/O, geometry
+uv run pytest -m "not slow"    # skip the C++ parity test (it skips itself without ../neuromesh-cgal/data/output)
+```
+
+`neuromesh.partition.synthetic.make_synthetic_neuron()` builds a neuron with known anatomy (soma, two dendrites,
+spines with necks, optional handle spines) for tests and demos.
