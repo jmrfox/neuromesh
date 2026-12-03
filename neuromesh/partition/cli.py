@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 from . import merge as M
 from .io import InputMeshError, load_mesh, read_sdf, read_seg, write_sdf
 from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, partition_mesh
@@ -103,12 +105,16 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     log = (lambda *a: None) if args.quiet else (lambda *a: print("[neuromesh]", *a, flush=True))
     t0 = time.perf_counter()
+    if not args.fov_margin >= 0:  # (also rejects nan)
+        print(f"error: --fov-margin must be >= 0, got {args.fov_margin}", file=sys.stderr)
+        return 2
     fov_box = args.fov_box
     if fov_box is not None and fov_box != "auto":
         try:
             fov_box = tuple(float(x) for x in fov_box.split(","))
-            assert len(fov_box) == 6
-        except (ValueError, AssertionError):
+            if len(fov_box) != 6:
+                raise ValueError("need 6 numbers")
+        except ValueError:
             print("error: --fov-box takes auto or x0,y0,z0,x1,y1,z1", file=sys.stderr)
             return 2
     try:
@@ -116,6 +122,12 @@ def main(argv: list[str] | None = None) -> int:
     except InputMeshError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if fov_box is not None:
+        try:
+            M.resolve_fov_box(np.asarray(mesh.vertices, dtype=np.float64), fov_box, args.fov_margin)
+        except M.FovBoxError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     log(f"loaded {args.input}: {report.faces} faces"
         + (f" (repaired: {report.holes_filled} holes filled, {report.faces_dropped} faces dropped)"
            if report.repaired else ""))

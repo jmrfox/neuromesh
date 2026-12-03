@@ -131,11 +131,16 @@ spine's base reads as thick as the soma:
   non-physical cap, and the SDF along the cap's rim is often low enough that a piece of the rim is labelled spine.
   `--fov-box auto` (the mesh bounding box) or `--fov-box x0,y0,z0,x1,y1,z1` turns on a fix: a spine that reaches
   the box (within `--fov-margin`, default 1% of the box's largest side) and has **no neck** joins the part it
-  attaches to, logged as `fov_cap_merged` with its location. No neck means its opening onto its parent (taken as a
-  circle as long as that loop, since the loop bends around the cap's rim) is at least half its own surface: no
-  deeper than a hemisphere, a lid rather than a protrusion (a real spine's neck opening is a few % of its surface,
-  also when the box cuts its head). Spines with a tunnel are kept as in D-16
-  (`fov_cap_kept`), and `no_tunnel_moved` covers these merges too.
+  attaches to, logged as `fov_cap_merged` with its location and the measured ratio (`opening`). No neck means its
+  opening onto its parent (taken as a circle as long as that loop, since the loop bends around the cap's rim) is
+  at least half its own surface: no deeper than a hemisphere, a lid rather than a protrusion. Most spines have a
+  narrow neck and stay far below that, also when the box cuts their head. But short, wide (stubby) spines can pass
+  too (about 5% of the spines on `cell_wrapped_simplified_1cc.obj`, none of them near its box), and the loop length
+  runs high on the jagged, stair-step loops of a real mesh (ratios above 1 occur). So the option assumes that no
+  stubby spine touches the box; check the `opening` values of the merges. Spines with a tunnel are kept as in D-16
+  (`fov_cap_kept`, also with `opening`), and `no_tunnel_moved` covers these merges too. A box given by hand must
+  hold the mesh (within the margin), with each lower corner below the upper one; otherwise the run stops with an
+  error.
 - The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
   `no_tunnel_moved` fails if the D-16 or D-20 merges raised the genus of a soma or dendrite part's surface. It compares
   each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already
