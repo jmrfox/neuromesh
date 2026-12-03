@@ -74,6 +74,12 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--spine-max-length", type=float, default=1.5,
                     help="longest spine, as its extent along its principal axis in soma radii "
                     "(sqrt(soma area / 4 pi)); longer thin parts are dendrite. 0 turns the limit off")
+    mg.add_argument("--spine-min-area-fraction", type=float, default=M.DEFAULT_SPINE_MIN_AREA_FRACTION,
+                    help="D-16: a spine smaller than this fraction of the cell's surface joins the soma or "
+                    "dendrite it attaches to; 0 turns this off")
+    mg.add_argument("--label-rule", choices=list(M.LABEL_RULES), default="structure",
+                    help="structure: dendrites are big processes and the path to them, every other connected "
+                    "group of parts is one spine (D-15); sdf: the thinness-percentile rule of PR #1")
     mg.add_argument("--keep-dents", dest="merge_dents", action="store_false",
                     help="keep leaf parts that are flat or concave patches (non-positive closed volume) "
                     "instead of merging them into their neighbour (merging is the default); such parts fail R3%(default).0s")
@@ -114,7 +120,9 @@ def main(argv: list[str] | None = None) -> int:
         spine_sdf_percentile=args.spine_sdf_percentile, max_passes=args.max_passes, soma_id=args.soma_id,
         soma_rule=args.soma_rule, spine_max_area_fraction=args.spine_max_area_fraction,
         spine_max_faces=args.spine_max_faces,
-        spine_max_length=args.spine_max_length or None, leaf_stub_into_soma=args.leaf_stub_into_soma,
+        spine_max_length=args.spine_max_length or None,
+        spine_min_area_fraction=args.spine_min_area_fraction, label_rule=args.label_rule,
+        leaf_stub_into_soma=args.leaf_stub_into_soma,
         merge_dents=args.merge_dents,
         plane_band=args.plane_band, check_caps=args.check_caps,
     )

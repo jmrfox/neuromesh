@@ -67,7 +67,7 @@ def test_spine_length_limit():
     assert sum(p.label == "spine" for p in off.parts) == 3
     assert sum(p.label == "spine" for p in tight.parts) == 0
     assert tight.log["too_long_for_spine"] == 3
-    assert "length <=" in tight.log["spine_rule"]
+    assert "soma radii" in tight.log["spine_rule"]
 
 
 def test_spine_max_length_zero_means_no_limit_in_python_too():
@@ -78,4 +78,29 @@ def test_spine_max_length_zero_means_no_limit_in_python_too():
         r = partition_mesh(m, cut_mode="edge", spine_max_length=off)
         assert sum(p.label == "spine" for p in r.parts) == 3, off
         assert r.log["too_long_for_spine"] == 0
-        assert "length <=" not in r.log["spine_rule"]
+        assert "soma radii" not in r.log["spine_rule"]
+
+
+def test_tunnel_in_a_dendrite_is_a_warning_not_a_failure():
+    """F-9 (D-13): a dendrite part with a handle gets a tunnel_in_non_spine warning with its
+    count; the soma (genus 0) does not; nothing fails."""
+    import trimesh
+
+    from neuromesh.partition.mixed import detect_mixed_parts
+
+    sphere = trimesh.creation.icosphere(3)
+    torus = trimesh.creation.torus(3.0, 0.6)
+    torus.apply_translation([10.0, 0, 0])
+    v = np.vstack([sphere.vertices, torus.vertices])
+    f = np.vstack([sphere.faces, torus.faces + len(sphere.vertices)])
+    labels = np.r_[np.zeros(len(sphere.faces), int), np.ones(len(torus.faces), int)]
+    sdf = np.full(len(f), 0.5)
+    w = detect_mixed_parts(v, f, labels, sdf, ["soma", "dendrite"], {1: 0}, np.stack([v.min(0), v.max(0)]))
+    tun = [x for x in w if x["signal"] == "tunnel_in_non_spine"]
+    assert [(x["part"], x["tunnels"]) for x in tun] == [(1, 1)]
+
+
+def test_tunnel_count_is_logged(synthetic_partition):
+    result, _ = synthetic_partition
+    assert result.log["tunnels_in_non_spine"] == 0  # the synthetic neuron has no tunnels
+    assert result.checks.ok

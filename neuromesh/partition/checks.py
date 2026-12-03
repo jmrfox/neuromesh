@@ -22,6 +22,10 @@ class CheckReport:
     r7_tree: bool = True  # attachment junctions form a tree rooted at the soma
     contacts: int = 0  # contact junctions (extra loops of handles; not part of the tree)
     plane_x_on_cap: bool = True  # plane junctions: X in the cap plane and inside the cap
+    spines_separate: bool = True  # D-15: no junction (attachment or contact) joins two spine parts
+    # D-16 merges added no tunnel to a soma/dendrite part (set by the pipeline; not
+    # checkable from saved files, which don't record merges)
+    no_tunnel_moved: bool = True
     failures: list[str] = field(default_factory=list)
     # possible mixed parts (D-13): reported, never a failure; see neuromesh.partition.mixed
     warnings: list[str] = field(default_factory=list)
@@ -30,7 +34,8 @@ class CheckReport:
     def ok(self) -> bool:
         return (
             self.r3_closed and self.r3_single_piece and self.r4_shared_caps and self.r5_junction_records
-            and self.r6_ok and self.r7_tree and self.plane_x_on_cap
+            and self.r6_ok and self.r7_tree and self.plane_x_on_cap and self.spines_separate
+            and self.no_tunnel_moved
         )
 
     def summary(self) -> str:
@@ -38,7 +43,8 @@ class CheckReport:
             f"R3 closed={self.r3_closed} single_piece={self.r3_single_piece}; "
             f"R4 shared_caps={self.r4_shared_caps}; R5 records={self.r5_junction_records} "
             f"plane_X_on_cap={self.plane_x_on_cap}; R6 volume_error={self.r6_volume_error:.3e} "
-            f"ok={self.r6_ok}; R7 attachment_tree={self.r7_tree} (contacts {self.contacts})"
+            f"ok={self.r6_ok}; R7 attachment_tree={self.r7_tree} (contacts {self.contacts}); "
+            f"spines_separate={self.spines_separate} no_tunnel_moved={self.no_tunnel_moved}"
         )
 
 
@@ -103,8 +109,10 @@ def check_partition(
     junction_records: list[dict],
     input_volume: float,
     volume_tolerance: float = 0.005,
+    labels: list[str] | None = None,
 ) -> CheckReport:
-    """Run R3-R7.
+    """Run R3-R7, and with ``labels`` (soma / dendrite / spine per part) the D-15 check
+    that no two spine parts share a boundary: a spine touches only the soma or dendrites.
 
     ``part_meshes[i]`` is (vertices, faces) of part i as written; ``cap_ranges[i]``
     maps junction id -> (first face, face count) of that junction's cap in part i.
@@ -180,6 +188,13 @@ def check_partition(
                 if not inside:
                     rep.plane_x_on_cap = False
                     rep.failures.append(f"plane junction {jid}: X lies outside its cap")
+    if labels is not None:
+        for rec in junction_records:
+            ps = rec.get("parts", ())
+            if len(ps) == 2 and all(0 <= q < len(labels) and labels[q] == "spine" for q in ps):
+                rep.spines_separate = False
+                rep.failures.append(f"D-15 junction {rec.get('id')}: spines {ps[0]} and {ps[1]} touch "
+                                    f"({rec.get('kind')})")
     total = float(np.sum(vols))
     rep.r6_volume_error = abs(total - input_volume) / abs(input_volume)
     rep.r6_ok = rep.r6_volume_error <= volume_tolerance
@@ -256,9 +271,10 @@ def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:
     out = Path(out_dir)
     parts = json.loads((out / "parts.json").read_text())
     junctions = json.loads((out / "junctions.json").read_text())["junctions"]
-    meshes, caps = [], []
+    meshes, caps, labels = [], [], []
     for rec in sorted(parts["parts"], key=lambda r: r["id"]):
+        labels.append(rec.get("label"))
         m = trimesh.load(out / rec["file"], process=False)
         meshes.append((np.asarray(m.vertices), np.asarray(m.faces)))
         caps.append({c["junction"]: (c["first_face"], c["face_count"]) for c in rec["caps"]})
-    return check_partition(meshes, caps, junctions, parts["input_volume"], volume_tolerance)
+    return check_partition(meshes, caps, junctions, parts["input_volume"], volume_tolerance, labels=labels)

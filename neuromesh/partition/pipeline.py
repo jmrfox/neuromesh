@@ -52,6 +52,8 @@ class PartitionOptions:
     spine_max_faces: int | None = None
     spine_max_area_fraction: float = M.DEFAULT_SPINE_MAX_AREA_FRACTION
     spine_max_length: float | None = M.DEFAULT_SPINE_MAX_LENGTH_SOMA_RADII  # in soma radii; None or <= 0 = no limit
+    spine_min_area_fraction: float = M.DEFAULT_SPINE_MIN_AREA_FRACTION  # D-16: smaller spines join their parent
+    label_rule: str = "structure"  # D-15 ("structure") or PR #1's thinness rule ("sdf")
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
     merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
@@ -78,6 +80,8 @@ class PartitionOptions:
             spine_max_area_fraction=self.spine_max_area_fraction,
             spine_max_faces=self.spine_max_faces,
             spine_max_length_soma_radii=self.spine_max_length,
+            spine_min_area_fraction=self.spine_min_area_fraction,
+            label_rule=self.label_rule,
         )
 
 
@@ -111,6 +115,7 @@ class PartitionResult:
     log: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
+    tunnels_moved: list[str] = field(default_factory=list)  # D-16 merges that put a tunnel in a soma/dendrite part
 
     def run_checks(self) -> CheckReport:
         self.checks = check_partition(
@@ -118,7 +123,11 @@ class PartitionResult:
             [p.caps for p in self.parts],
             [j.to_record() for j in self.junctions],
             self.input_volume,
+            labels=[p.label for p in self.parts],
         )
+        if self.tunnels_moved:
+            self.checks.no_tunnel_moved = False
+            self.checks.failures += self.tunnels_moved
         self.checks.warnings = [_warning_text(w) for w in self.mixed_part_warnings]
         return self.checks
 
@@ -282,14 +291,15 @@ def partition_mesh(
         parts=len(tree.kinds),
         part_labels=dict(_count(tree.kinds)),
         attachment_rule=tree.attachment_rule,
-        spine_rule=(f"median SDF < p{opts.spine_sdf_percentile:g} of part medians, area <= "
-                    f"{opts.spine_max_area_fraction:g} of the surface, >= {opts.min_spine_faces} faces"
-                    + (f", length <= {opts.spine_max_length:g} soma radii ({reg.spine_max_length:.6g})"
-                       if reg.spine_max_length is not None else "")),
+        label_rule=opts.label_rule,
+        spine_rule=_spine_rule_text(opts, reg),
         too_long_for_spine=reg.too_long_for_spine,
     )
     for case in reg.cases:
-        log.setdefault("handle_cases", []).append(case)
+        key = "spine_merges" if case["kind"].startswith("spine_") else "handle_cases"
+        log.setdefault(key, []).append(case)
+    log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    tunnels_moved = _tunnels_moved(faces, tree)
     done()
 
     done = stage("cut")
@@ -334,14 +344,48 @@ def partition_mesh(
                                np.stack([vertices.min(0), vertices.max(0)]), edge_volumes=edge_vol,
                                volumes=getattr(state, "plane_volumes", None))
     log["mixed_part_rules"] = dict(_count(w["signal"] for w in mixed))
+    log["tunnels_in_non_spine"] = sum(w.get("tunnels", 0) for w in mixed)
     done()
 
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
-                             log=log, timings=timings, mixed_part_warnings=mixed)
+                             log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved)
     done = stage("checks")
     result.run_checks()
     done()
     return result
+
+
+def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
+    """Tunnels occur only in spines: a soma/dendrite part must not gain genus from the
+    spines D-16 merged into it.  Compares the genus of each such part's surface patch
+    with and without the merged-in faces.  (The input's own tunnels stay where they are:
+    on real meshes the soma and dendrite patches already have genus > 0.)"""
+    mask = tree.small_spine_faces
+    out = []
+    if mask is None or not mask.any():
+        return out
+    for p in np.unique(tree.labels[mask]).tolist():
+        if tree.kinds[p] == M.SPINE:
+            continue
+        sel = tree.labels == p
+        g_all = M.patch_genus(faces[sel])
+        g_own = M.patch_genus(faces[sel & ~mask])
+        if g_all > g_own:
+            out.append(f"D-16 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
+    return out
+
+
+def _spine_rule_text(opts: PartitionOptions, reg) -> str:
+    length = (f", length <= {opts.spine_max_length:g} soma radii ({reg.spine_max_length:.6g})"
+              if reg.spine_max_length is not None else "")
+    small = (f"; spines under {opts.spine_min_area_fraction:g} of the surface join their parent"
+             if opts.spine_min_area_fraction and opts.spine_min_area_fraction > 0 else "")
+    if opts.label_rule == "structure":
+        return (f"dendrite = part or protrusion with area > {opts.spine_max_area_fraction:g} of the surface"
+                f"{length.replace('length <=', 'or length >')}, and the parts on its path to the soma; "
+                f"every other connected group of parts = one spine{small}")
+    return (f"median SDF < p{opts.spine_sdf_percentile:g} of part medians, area <= "
+            f"{opts.spine_max_area_fraction:g} of the surface, >= {opts.min_spine_faces} faces{length}{small}")
 
 
 def _warning_text(w: dict) -> str:

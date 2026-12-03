@@ -52,7 +52,7 @@ result.save("out/")
 | `parts.json` | per part: id, label, file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
 | `junctions.json` | one record per cut (below) |
 | `segment.seg` | part id per input face (C++ `.seg` sidecar format); see below for faces a plane cut splits |
-| `partition_log.txt` | parameters, counts, merges by rule, handle cases, fallbacks, timings, check results, mixed-part warnings |
+| `partition_log.txt` | parameters, counts, merges by rule, handle cases, spine merges (`spine_merges`: chunks joined, spines under the size threshold), fallbacks, timings, check results, mixed-part warnings |
 
 **Split faces in `segment.seg`.** A plane cut splits the input triangles it crosses, so one input face can lie in
 two parts. Such a face goes to the part holding most of its area (ties: the lower part id). If that leaves a part
@@ -75,20 +75,25 @@ Junction record:
 
 ### Attachments and contacts (D-9)
 
-Real neuron meshes have tunnels (handles). In this data they occur only in spines: a spine head or neck touching
-its shaft a second time, typically a wrapping artifact. The soma and large processes never have them. A tunnel means
-two parts share more than one boundary loop, or the part graph has a cycle. The partition handles this without
+Real neuron meshes have tunnels (handles). In this cell they occur only in spines: a spine head or neck touching
+its shaft a second time, typically a wrapping artifact. The soma and the dendrites themselves have none
+(`cell_wrapped_simplified_1cc.obj` has genus 127; the soma part has genus 0). Where the partition leaves a tunnel
+inside a dendrite part, that part holds spine tissue (see the `tunnel_in_non_spine` warning below). Between parts,
+a tunnel means two parts share more than one boundary loop, or the part graph has a cycle. The partition handles this without
 merging a spine into its neighbour:
 
 - **Attachment junctions form a tree rooted at the soma (R7).** Every part except the soma has exactly one: its
   connection toward the soma.
-- **A spine's attachment is its neck:** of all the loops the spine shares with its neighbours, the one with the
-  **smallest cap area**. Ties go to the lowest median SDF of the spine faces on the loop.
+- **A spine's parent is the neighbour it shares the most boundary with** (summed loop lengths), and its
+  attachment is the loop to that neighbour with the **smallest cap area**: its neck. Ties go to the lowest median
+  SDF of the spine faces on the loop. (For a one-piece spine this is the neck. Once D-15 joins a thick foot, neck
+  and head into one part, the neck is inside the part and the foot's base is the widest contact, so a head that
+  merely touches another dendrite does not become the attachment.)
 - **Every other shared loop is a `contact` junction.** It has the same identical, oppositely oriented cap on both
   parts and the full record, but is not part of the tree. `partition_log.txt` and `CheckReport.contacts` give
   the count.
 - **Spines are never merged into the soma or a dendrite because of a handle.** Spine-labelled pieces of one spine
-  split across a handle are merged into one spine.
+  split across a handle are merged into one spine (and so are all touching spine pieces, D-15).
 - **A handle or cycle through soma/dendrite parts only** is logged under `handle_cases` with the part ids and
   location. Since tunnels occur only in spines, a spine-sized part on it (at most `--spine-max-area-fraction` of
   the surface), typically a thick spine head or a stubby spine that the thinness rule called dendrite, is
@@ -98,24 +103,60 @@ merging a spine into its neighbour:
 
 ### Labels
 
+Spines only touch a dendrite or the soma, never another spine (D-15). The default label rule (`--label-rule
+structure`) follows from that and from the cell's shape. It does not use thickness, because next to the soma a
+spine's base reads as thick as the soma:
+
 - **soma**: the segment with the largest area × median SDF (`--soma-rule faces` gives the C++ largest face count).
-- **spine**: thin (median SDF below the `--spine-sdf-percentile` of part medians), small (at most
-  `--spine-max-area-fraction`, default 2.5%, of the cell's surface), at least `--min-spine-faces` faces, and
-  short: its extent along its principal axis is at most `--spine-max-length` soma radii (default 1.5; the soma
-  radius is sqrt(soma area / 4π); 0 turns the limit off). The soma radius comes from the soma part's own surface, so on a cell
-  whose soma is split into many small pieces the limit gets shorter; set `--spine-max-length` if needed.
-- **dendrite**: everything else. Long thin processes and dendrite pieces cut at the field-of-view edge are dendrite.
+- **dendrite**: a *process*, i.e. a part too big or too long to be a spine: more than `--spine-max-area-fraction`
+  (default 2.5%) of the cell's surface, or longer than `--spine-max-length` soma radii (default 1.5; length is the
+  extent along the principal axis, the soma radius is sqrt(soma area / 4π); 0 turns the limit off). Every part on
+  the **widest path** from the soma to a process is dendrite too, so a dendrite may come out as a chain of pieces
+  (D-8). The widest path maximizes the narrowest shared boundary (in mesh edges) along the way (ties: fewer parts),
+  so a dendrite's trunk wins over a spine whose narrow neck happens to touch both the soma and the trunk.
+  Dendrites cut at the field-of-view edge are processes by size. The soma radius comes from the soma part's own
+  surface, so on a cell whose soma is split into many small pieces the length limit gets shorter; set
+  `--spine-max-length` if needed.
+- **spine**: every other part. Each connected group of such parts is one protrusion off the soma or a dendrite and
+  becomes **one spine part** (`spine_chunks_merged` in the log, with location): a thick base chunk, a neck and a
+  head segmented apart are joined. If a group as a whole is bigger or longer than the limits above, it is dendrite
+  instead (e.g. a thin side branch reaching the field-of-view edge).
+- **Spine size threshold (D-16).** A spine smaller than `--spine-min-area-fraction` of the surface (default
+  0.0002 = 0.02%) joins the soma or dendrite it attaches to (its parent, as above). Each
+  merge is logged as `spine_below_min_area` with its location. 0 turns this off.
+  A small spine with a tunnel is kept, so the tunnel stays inside a spine (D-9): one with more than one boundary
+  loop (a tunnel or a contact), a handle spine, or one whose own surface has a handle. Each is logged once as
+  `spine_below_min_area_kept` with the reason.
+- The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
+  `no_tunnel_moved` fails if the D-16 merges raised the genus of a soma or dendrite part's surface. It compares
+  each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already
+  hold tunnels: on `cell_wrapped_simplified_1cc.obj` they carry 15 in six parts (genus 1, 1, 2, 3, 3 and 5; the soma has none),
+  mostly thin and at spine feet. That is spine tissue left inside dendrites, reported as a `tunnel_in_non_spine`
+  warning (below), not tolerated as normal input. Genus is counted on the part's surface, with pinched vertices
+  (two face fans meeting at one point) split so that a pinch doesn't count as a tunnel.
+- `too_long_for_spine` in the log counts the parts and spine groups that the length limit alone made dendrite.
+
+`--label-rule sdf --spine-min-area-fraction 0` restores the rule of PR #1: a spine is thin (median SDF below the `--spine-sdf-percentile` of
+part medians), small, at least `--min-spine-faces` faces and short. That rule calls thick spine bases on the soma
+dendrite, and its "only link to a dendrite piece" fix then turns their thin necks into dendrite too.
+
+On `cell_wrapped_simplified_1cc.obj` the person's part labels (a hint, not ground truth: D-17) agree with the
+structure rule on 96 of 113 labelled parts (85%; PR #1's rule: 80, 71%). See the PR for the confusion matrix and
+the disagreements.
 
 **Mixed-part warnings (D-13).** Without labelled ground truth a mixed part can't be ruled out, so the result lists
 suspicious parts as warnings (`CheckReport.warnings`, `mixed_part_warnings` in the log). They are never check
 failures and change nothing. Signals: a dendrite with a thin region (≥ 10% of its area, ≥ 4× thinner in SDF than
 the rest: a spine absorbed?), a spine with ≥ 25% of its area as thick as 0.75× its parent's median SDF, a spine
 without a thin neck that reaches the mesh bounding box (a cut-off dendrite end?), and in plane mode a part whose
-volume moved more than 15% against edge mode. See `neuromesh/partition/mixed.py`.
+volume moved more than 15% against edge mode, and a soma or dendrite part with a tunnel (`tunnel_in_non_spine`,
+with the count; tunnels occur only in spines, so it most likely holds spine tissue). `partition_log.txt` gives
+the total as `tunnels_in_non_spine`, a target for later work to bring to 0. See `neuromesh/partition/mixed.py`.
 
 The defaults lean toward more, anatomically pure parts (D-8): one dendrite may come out as a chain of several
 dendrite parts, but a part never mixes soma, dendrite and spine surface. Small thick leaves on the soma are not
-merged into it (D-10; `--leaf-stub-into-soma` restores the C++ behaviour). The one exception is a **dent**: a leaf
+merged into it (D-10; `--leaf-stub-into-soma` restores the C++ behaviour). The exceptions are spines under the
+D-16 size threshold (above) and a **dent**: a leaf
 part whose closed volume is not positive, i.e. a flat or concave patch rather than a protrusion. It can't be a
 compartment (R3 needs a positive volume), so it joins its only neighbour, the soma included, and the log lists
 it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
@@ -157,6 +198,10 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
    - R6: the part volumes sum to the input volume within 0.5%. Shared caps cancel, so in practice the error is
      about 1e-16.
    - R7: the attachments form a tree rooted at the soma, and each one's first part is the one nearer the soma.
+   - D-15 (`spines_separate`): no junction joins two spine parts (`check_output_dir` reads the labels from
+     `parts.json`).
+   - D-16 (`no_tunnel_moved`): small-spine merges added no tunnel to a soma or dendrite part. This one runs on the
+     result only: saved files don't record merges.
 
 ## Tests
 
