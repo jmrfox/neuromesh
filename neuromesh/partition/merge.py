@@ -5,7 +5,7 @@ union-find passes that absorb tiny islands (``artifact``), neck/bridge slivers
 (``bridge``) and thick leaf stubs (``leaf_stub``), while thin end segments are
 kept as spines.
 
-``regularize_parts`` is new.  Closed parts with one shared cap per cut need
+``build_part_graph`` is new.  Closed parts with one shared cap per cut need
 every boundary between parts to be one simple loop separating exactly two
 parts, and the parts to form a tree.  It removes pinches and triple junctions
 by moving a few faces, and merges parts only where that is not enough.
@@ -19,7 +19,6 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 import numpy as np
-import scipy.sparse as sp
 
 from .topology import (
     NonSimpleLoopError,
@@ -34,6 +33,7 @@ DEFAULT_MIN_SPINE_FACES = 10
 DEFAULT_BRIDGE_MAX_FACES = 250
 DEFAULT_SPINE_SDF_PERCENTILE = 80.0
 DEFAULT_MAX_PASSES = 64
+DEFAULT_SPINE_MAX_AREA_FRACTION = 0.025  # a spine has at most 2.5% of the cell's surface
 
 
 @dataclass
@@ -45,6 +45,7 @@ class MergeOptions:
     soma_id: int | None = None
     max_passes: int = DEFAULT_MAX_PASSES
     soma_rule: str = "faces"  # "faces" (C++) or "thick_area"
+    leaf_stub_into_soma: bool = True  # C++ behaviour; the pipeline default is False (D-10)
 
 
 @dataclass
@@ -243,7 +244,10 @@ def evaluate_merge(info, by_id, opts: MergeOptions, soma: int, threshold: float)
     if is_bridge(info, by_id, opts.bridge_max_faces, soma):
         return info.id, choose_bridge_target(info, by_id, soma)
     if info.degree == 1 and info.median_sdf >= threshold and info.face_count < opts.bridge_max_faces:
-        return info.id, next(iter(info.neighbors))
+        target = next(iter(info.neighbors))
+        if target == soma and not opts.leaf_stub_into_soma:
+            return None  # a small thick leaf on the soma may be a stubby spine: keep it
+        return info.id, target
     return None
 
 
@@ -309,15 +313,6 @@ def merge_segments(
 # --------------------------------------------------------------------------- regularize
 
 
-@dataclass
-class RegularizeReport:
-    faces_moved: int = 0
-    pinches_fixed: int = 0
-    triple_fixes: int = 0
-    merges: list[tuple[int, int, str]] = field(default_factory=list)
-    iterations: int = 0
-
-
 def _compact(labels: np.ndarray, keep_first: int | None = None) -> tuple[np.ndarray, int | None]:
     uniq, inv = np.unique(labels, return_inverse=True)
     new_keep = None
@@ -327,7 +322,7 @@ def _compact(labels: np.ndarray, keep_first: int | None = None) -> tuple[np.ndar
 
 
 class _Regularizer:
-    def __init__(self, faces, twin, labels, soma_part, min_faces, report):
+    def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule):
         self.faces = np.asarray(faces, dtype=np.int64)
         self.twin = twin
         self.src, self.tgt = halfedges(self.faces)
@@ -337,6 +332,12 @@ class _Regularizer:
         self.soma = soma_part
         self.min_faces = min_faces
         self.report = report
+        self.sdf = np.asarray(sdf, dtype=np.float64)
+        self.face_areas = np.asarray(face_areas, dtype=np.float64)
+        self.rule = rule
+        self.forced_dendrite = np.zeros(len(self.labels), dtype=bool)
+        self.spine_threshold = 0.0
+        self._reported: set = set()
 
     # -- helpers ----------------------------------------------------------------
 
@@ -494,53 +495,159 @@ class _Regularizer:
             self.report.triple_fixes += 1
         return True
 
-    def fix_multi_loops(self, loops) -> bool:
-        seen: dict[tuple[int, int], int] = defaultdict(int)
-        for part, _, nb in loops:
-            seen[(part, int(nb[0]))] += 1
-        bad = [(a, b) for (a, b), c in seen.items() if c > 1]
-        if not bad:
-            return False
+    # -- kinds and handles (D-9) ---------------------------------------------
+
+    def kinds(self) -> list[str]:
+        """Provisional soma / dendrite / spine kind of every current part."""
+        n = int(self.labels.max()) + 1
+        med = _medians(self.labels, self.sdf, n)
+        cnt = np.bincount(self.labels, minlength=n)
+        area = np.bincount(self.labels, weights=self.face_areas, minlength=n)
+        forced = np.bincount(self.labels, weights=self.forced_dendrite.astype(float), minlength=n) > 0.5 * cnt
+        rule = self.rule
+        thr = compute_percentile(med.tolist(), rule.spine_sdf_percentile)
+        total = float(self.face_areas.sum())
+        out = []
+        for i in range(n):
+            if i == self.soma:
+                out.append(SOMA)
+            elif (
+                not forced[i]
+                and cnt[i] >= rule.min_spine_faces
+                and med[i] < thr
+                and area[i] <= rule.spine_max_area_fraction * total
+                and (rule.spine_max_faces is None or cnt[i] <= rule.spine_max_faces)
+            ):
+                out.append(SPINE)
+            else:
+                out.append(DENDRITE)
+        self.spine_threshold = thr
+        return out
+
+    def _adjacency(self):
+        pairs, counts = _boundary_pairs(self.labels, self.twin)
+        adj = defaultdict(set)
+        for a, b in pairs.tolist():
+            adj[a].add(b)
+            adj[b].add(a)
+        return pairs, counts, adj
+
+    def _case(self, kind: str, a: int, b: int):
+        """Record a handle/cycle case by the vertices on the a/b boundary (ids stay valid)."""
+        h = np.arange(len(self.twin))
+        own, oth = self.labels[h // 3], self.labels[self.twin // 3]
+        verts = np.unique(self.src[(own == a) & (oth == b)])
+        self.report.cases.append({"kind": kind, "vertices": verts})
+
+    def merge_spine_pieces(self, kinds) -> bool:
+        """D-9.5: adjacent spine-labelled parts are pieces of one spine: merge them."""
+        pairs, _, _ = self._adjacency()
         sizes = self.sizes()
         touched: set[int] = set()
-        for a, b in sorted(bad, key=lambda p: min(sizes[p[0]], sizes[p[1]])):
+        did = False
+        for a, b in pairs.tolist():
+            if kinds[a] == SPINE and kinds[b] == SPINE and a not in touched and b not in touched:
+                small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
+                self.merge(small, big, "spine_pieces")
+                touched.update((a, b))
+                did = True
+        return did
+
+    def fix_orphans(self, kinds) -> bool:
+        """A soma/dendrite part reachable only through spine parts means those
+        'spines' are really thin dendrite pieces: relabel them dendrite."""
+        _, _, adj = self._adjacency()
+        n = len(kinds)
+        reach = {self.soma}
+        dq = deque([self.soma])
+        while dq:
+            x = dq.popleft()
+            for y in adj[x]:
+                if y not in reach and kinds[y] != SPINE:
+                    reach.add(y)
+                    dq.append(y)
+        orphans = [i for i in range(n) if kinds[i] != SPINE and i not in reach]
+        if not orphans:
+            return False
+        bridge = {y for o in orphans for y in adj[o] if kinds[y] == SPINE}
+        for b in bridge:
+            self.forced_dendrite[self.labels == b] = True
+        self.report.spines_relabelled_dendrite += len(bridge)
+        return bool(bridge)
+
+    def fix_dendrite_handles(self, loops, kinds) -> bool:
+        """D-9.4: two non-spine parts sharing 2+ loops.  Dendrite-dendrite pairs are
+        merged; a pair involving the soma is never merged (it stays a contact)."""
+        seen: dict[tuple[int, int], list] = defaultdict(list)
+        for part, loop, nb in loops:
+            other = int(nb[0])
+            if part < other:
+                seen[(part, other)].append(loop)
+        sizes = self.sizes()
+        did = False
+        touched: set[int] = set()
+        for (a, b), ls in seen.items():
+            if len(ls) < 2 or SPINE in (kinds[a], kinds[b]):
+                continue
+            key = ("handle", min(a, b), max(a, b))
+            if SOMA in (kinds[a], kinds[b]):
+                if key not in self._reported:
+                    self._reported.add(key)
+                    self._case("handle_soma_dendrite_kept_as_contact", a, b)
+                continue
             if a in touched or b in touched:
                 continue
+            self._case("handle_dendrite_dendrite_merged", a, b)
             small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
-            self.merge(small, big, "multi_loop")
+            self.merge(small, big, "dendrite_handle")
             touched.update((a, b))
-        return True
+            did = True
+        return did
 
-    def fix_cycles(self) -> bool:
-        pairs, counts = _boundary_pairs(self.labels, self.twin)
-        n = int(self.labels.max()) + 1
-        if len(pairs) == n - 1:
-            return False  # connected with n-1 edges: a tree
-        adj = defaultdict(list)
-        for (a, b) in pairs.tolist():
-            adj[a].append(b)
-            adj[b].append(a)
+    def fix_dendrite_cycles(self, kinds) -> bool:
+        """D-9.4: a cycle through soma/dendrite parts only: merge one dendrite-dendrite
+        pair on it (a cycle of 3+ parts always has an edge away from the soma)."""
+        _, _, adj = self._adjacency()
+        ns = [i for i in range(len(kinds)) if kinds[i] != SPINE]
+        nsset = set(ns)
         parent = {self.soma: -1}
+        depth = {self.soma: 0}
         dq = deque([self.soma])
         extra = None
         while dq and extra is None:
             x = dq.popleft()
-            for y in adj[x]:
+            for y in sorted(adj[x]):
+                if y not in nsset:
+                    continue
                 if y not in parent:
-                    parent[y] = x
+                    parent[y], depth[y] = x, depth[x] + 1
                     dq.append(y)
-                elif parent[x] != y:
+                elif parent[x] != y and parent.get(y) != x:
                     extra = (x, y)
                     break
         if extra is None:
             return False
+        # cycle = path x -> lca -> y plus edge (x, y)
+        x, y = extra
+        px, py = [x], [y]
+        while px[-1] != py[-1]:
+            if depth[px[-1]] >= depth[py[-1]]:
+                px.append(parent[px[-1]])
+            else:
+                py.append(parent[py[-1]])
+        cycle = px + py[-2::-1]
+        edges = list(zip(cycle, cycle[1:] + cycle[:1]))
+        dd = [(a, b) for a, b in edges if kinds[a] == DENDRITE and kinds[b] == DENDRITE]
+        if not dd:
+            raise RuntimeError(f"cycle through parts {cycle} has no dendrite-dendrite edge to merge")
         sizes = self.sizes()
-        a, b = extra
+        a, b = min(dd, key=lambda e: min(sizes[e[0]], sizes[e[1]]))
+        self._case("cycle_through_soma_dendrite_merged", a, b)
         small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
-        self.merge(small, big, "cycle")
+        self.merge(small, big, "dendrite_cycle")
         return True
 
-    def run(self, max_iter: int = 100):
+    def run(self, max_iter: int = 200):
         for it in range(max_iter):
             self.report.iterations = it + 1
             self.split_components()
@@ -554,93 +661,186 @@ class _Regularizer:
                 continue
             if self.fix_triples(loops):
                 continue
-            if self.fix_multi_loops(loops):
+            kinds = self.kinds()
+            if self.merge_spine_pieces(kinds):
                 continue
-            if self.fix_cycles():
+            if self.fix_orphans(kinds):
                 continue
-            return self.labels, self.soma
+            if self.fix_dendrite_handles(loops, kinds):
+                continue
+            if self.fix_dendrite_cycles(kinds):
+                continue
+            return self.labels, self.soma, kinds, loops
         raise RuntimeError("could not regularize part boundaries; try a larger lambda or min_faces")
 
 
-def regularize_parts(faces, twin, labels, soma_part: int, min_faces: int = DEFAULT_MIN_FACES):
-    """Make every part boundary a set of simple loops, each shared by exactly
-    two parts, with the part graph a tree.  Returns (labels, soma, report)."""
-    report = RegularizeReport()
-    r = _Regularizer(faces, twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report)
-    out, soma = r.run()
-    return out, soma, report
+@dataclass
+class KindRule:
+    """When a part is a spine: thin, small, not tiny (D-10)."""
 
-
-# --------------------------------------------------------------------------- labelling
-
-SOMA, DENDRITE, SPINE = "soma", "dendrite", "spine"
+    spine_sdf_percentile: float = DEFAULT_SPINE_SDF_PERCENTILE
+    min_spine_faces: int = DEFAULT_MIN_SPINE_FACES
+    spine_max_area_fraction: float = DEFAULT_SPINE_MAX_AREA_FRACTION
+    spine_max_faces: int | None = None
 
 
 @dataclass
-class PartTree:
-    labels: np.ndarray  # part id per face; 0 is the soma, parents before children
+class RegularizeReport:
+    faces_moved: int = 0
+    pinches_fixed: int = 0
+    triple_fixes: int = 0
+    spines_relabelled_dendrite: int = 0
+    merges: list[tuple[int, int, str]] = field(default_factory=list)
+    cases: list[dict] = field(default_factory=list)
+    iterations: int = 0
+
+
+# --------------------------------------------------------------------------- part graph
+
+SOMA, DENDRITE, SPINE = "soma", "dendrite", "spine"
+ATTACHMENT, CONTACT = "attachment", "contact"
+
+
+@dataclass
+class JunctionSpec:
+    """A loop shared by two parts, before cutting.  ``parent`` is nearer the soma."""
+
+    parent: int
+    child: int
+    kind: str  # "attachment" (tree edge) or "contact" (extra loop, from a handle)
+    vertices: np.ndarray  # loop vertex ids (parent's direction)
+
+
+@dataclass
+class PartGraph:
+    labels: np.ndarray  # part id per face; 0 is the soma, parents numbered before children
     kinds: list[str]
-    parent: list[int]  # parent part id, -1 for the soma
+    parent: list[int]  # attachment-tree parent, -1 for the soma
+    junctions: list[JunctionSpec]  # attachments first (by child id), then contacts
     median_sdf: np.ndarray
     face_count: np.ndarray
     spine_sdf_threshold: float
+    report: RegularizeReport
+    attachment_rule: str = "spine neck = shared loop with the smallest cap area (tie: lowest median SDF of the spine faces on the loop)"
 
 
-def build_part_tree(
+def _loop_area(vertices: np.ndarray, loop_vertices: np.ndarray) -> float:
+    from .polygon import newell_normal
+
+    return float(np.linalg.norm(newell_normal(vertices[loop_vertices])))
+
+
+def build_part_graph(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    twin: np.ndarray,
     labels: np.ndarray,
     soma_part: int,
     sdf: np.ndarray,
-    twin: np.ndarray,
-    spine_sdf_percentile: float = DEFAULT_SPINE_SDF_PERCENTILE,
-    min_spine_faces: int = DEFAULT_MIN_SPINE_FACES,
-    spine_max_faces: int | None = None,
-) -> PartTree:
-    """Renumber parts breadth-first from the soma and label them.
+    face_areas: np.ndarray,
+    rule: KindRule | None = None,
+    min_faces: int = DEFAULT_MIN_FACES,
+) -> PartGraph:
+    """Regularize part boundaries, label parts and choose attachment/contact junctions (D-9).
 
-    A part is a spine if it is an end part (one neighbour), thinner than the
-    ``spine_sdf_percentile`` of part median SDFs, has at least
-    ``min_spine_faces`` faces and (if given) at most ``spine_max_faces``.
+    - Every shared boundary is a set of simple loops between exactly two parts.
+    - Spines are never merged into the soma or a dendrite because of a handle.
+      A spine sharing several loops with its neighbours keeps the loop with the
+      smallest cap area as its attachment (its neck); the others are contacts.
+    - Handles among soma/dendrite parts are reported; dendrite-dendrite ones are
+      merged, soma ones kept as contacts.  Nothing is ever merged into the soma.
+    - Attachment junctions form a tree rooted at the soma.
     """
-    n = int(labels.max()) + 1
-    pairs, _ = _boundary_pairs(labels, twin)
-    adj = defaultdict(list)
-    for a, b in pairs.tolist():
-        adj[a].append(b)
-        adj[b].append(a)
-    order = [soma_part]
-    parent_old = {soma_part: -1}
-    dq = deque([soma_part])
+    rule = rule or KindRule()
+    report = RegularizeReport()
+    r = _Regularizer(np.asarray(faces), twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report,
+                     sdf=sdf, face_areas=face_areas, rule=rule)
+    lab, soma, kinds, loops = r.run()
+    n = len(kinds)
+    # Loops per unordered pair, with the owning part's direction.
+    pair_loops: dict[tuple[int, int], list[tuple[int, np.ndarray]]] = defaultdict(list)
+    for part, loop, nb in loops:
+        other = int(nb[0])
+        if part < other:
+            pair_loops[(part, other)].append((part, loop.vertices))
+    adj = defaultdict(set)
+    for a, b in pair_loops:
+        adj[a].add(b)
+        adj[b].add(a)
+    # Attachment tree over soma/dendrite parts: BFS from the soma.
+    parent_old = {soma: -1}
+    order = [soma]
+    dq = deque([soma])
     while dq:
         x = dq.popleft()
         for y in sorted(adj[x]):
-            if y not in parent_old:
+            if y not in parent_old and kinds[y] != SPINE:
                 parent_old[y] = x
                 order.append(y)
                 dq.append(y)
+    # Spines attach through their neck loop.
+    med_face = sdf
+    attach_loop: dict[int, tuple[int, np.ndarray]] = {}
+    for i in range(n):
+        if kinds[i] != SPINE:
+            continue
+        cands = []
+        for j in adj[i]:
+            for owner, lv in pair_loops[(min(i, j), max(i, j))]:
+                area = _loop_area(vertices, lv)
+                fs = r.vf[lv].indices
+                fs = fs[lab[fs] == i]
+                tie = float(np.median(med_face[fs])) if len(fs) else np.inf
+                cands.append((area, tie, j, owner, lv))
+        if not cands:
+            raise RuntimeError(f"spine part {i} has no neighbour")
+        area, _, j, owner, lv = min(cands, key=lambda c: (c[0], c[1]))
+        parent_old[i] = j
+        attach_loop[i] = (owner, lv)
+    spines = [i for i in range(n) if kinds[i] == SPINE]
+    order += sorted(spines, key=lambda i: order.index(parent_old[i]))
     if len(order) != n:
-        raise RuntimeError("part graph is not connected")
+        raise RuntimeError("attachment tree does not reach every part")
     new_id = np.empty(n, dtype=np.int64)
     new_id[np.asarray(order)] = np.arange(n)
-    new_labels = new_id[labels]
+    depth = {soma: 0}
+    for o in order[1:]:
+        depth[o] = depth[parent_old[o]] + 1
+
+    def oriented(owner, lv, parent_part):
+        # Loop vertices run in the owner's halfedge direction; store the parent's.
+        return lv if owner == parent_part else lv[::-1].copy()
+
+    specs_att, specs_con = [], []
+    for o in order[1:]:
+        p = parent_old[o]
+        key = (min(o, p), max(o, p))
+        if o in attach_loop:
+            owner, lv = attach_loop[o]
+        else:
+            # soma/dendrite tree edge: the largest shared loop is the attachment
+            owner, lv = max(pair_loops[key], key=lambda t: _loop_area(vertices, t[1]))
+        specs_att.append(JunctionSpec(int(new_id[p]), int(new_id[o]), ATTACHMENT, oriented(owner, lv, p)))
+    att_sets = {(s.parent, s.child, frozenset(s.vertices.tolist())) for s in specs_att}
+    for (a, b), ls in sorted(pair_loops.items()):
+        pa, ch = (a, b) if (depth[a], new_id[a]) <= (depth[b], new_id[b]) else (b, a)
+        for owner, lv in ls:
+            v = oriented(owner, lv, pa)
+            if (int(new_id[pa]), int(new_id[ch]), frozenset(v.tolist())) in att_sets:
+                continue
+            specs_con.append(JunctionSpec(int(new_id[pa]), int(new_id[ch]), CONTACT, v))
+    specs_att.sort(key=lambda s: s.child)
+    specs_con.sort(key=lambda s: (s.parent, s.child))
+    new_labels = new_id[lab]
+    new_kinds = [kinds[o] for o in order]
     parent = [-1] + [int(new_id[parent_old[o]]) for o in order[1:]]
+    vf = r.vf
+    for c in report.cases:
+        fs = vf[c["vertices"]].indices if len(c["vertices"]) else np.zeros(0, int)
+        c["parts"] = sorted({int(x) for x in new_labels[fs]})
+        c["location"] = [float(x) for x in vertices[c["vertices"]].mean(0)] if len(c["vertices"]) else None
+        del c["vertices"]
     counts = np.bincount(new_labels, minlength=n)
     med = _medians(new_labels, sdf, n)
-    threshold = compute_percentile(med.tolist(), spine_sdf_percentile)
-    degree = np.zeros(n, dtype=np.int64)
-    for p in parent[1:]:
-        degree[p] += 1
-    degree[1:] += 1
-    kinds = []
-    for i in range(n):
-        if i == 0:
-            kinds.append(SOMA)
-        elif (
-            degree[i] == 1
-            and med[i] < threshold
-            and counts[i] >= min_spine_faces
-            and (spine_max_faces is None or counts[i] <= spine_max_faces)
-        ):
-            kinds.append(SPINE)
-        else:
-            kinds.append(DENDRITE)
-    return PartTree(new_labels, kinds, parent, med, counts, threshold)
+    return PartGraph(new_labels, new_kinds, parent, specs_att + specs_con, med, counts,
+                     float(r.spine_threshold), report)

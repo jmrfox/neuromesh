@@ -50,7 +50,9 @@ class PartitionOptions:
     max_passes: int = M.DEFAULT_MAX_PASSES
     soma_id: int | None = None  # segment id after the graph cut, as the C++ --soma-id
     spine_max_faces: int | None = None
+    spine_max_area_fraction: float = M.DEFAULT_SPINE_MAX_AREA_FRACTION
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
+    leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
     # plane cut
     plane_band: float = 2.0  # search radius around the loop, in loop radii
     check_caps: bool = True
@@ -64,6 +66,15 @@ class PartitionOptions:
             soma_id=self.soma_id,
             max_passes=self.max_passes,
             soma_rule=self.soma_rule,
+            leaf_stub_into_soma=self.leaf_stub_into_soma,
+        )
+
+    def kind_rule(self) -> M.KindRule:
+        return M.KindRule(
+            spine_sdf_percentile=self.spine_sdf_percentile,
+            min_spine_faces=self.min_spine_faces,
+            spine_max_area_fraction=self.spine_max_area_fraction,
+            spine_max_faces=self.spine_max_faces,
         )
 
 
@@ -244,21 +255,28 @@ def partition_mesh(
     done()
 
     done = stage("merge")
-    mr = M.merge_segments(segs, sdf_values, twin, opts.merge_options(), face_areas=_face_areas(vertices, faces))
+    areas = _face_areas(vertices, faces)
+    mr = M.merge_segments(segs, sdf_values, twin, opts.merge_options(), face_areas=areas)
     log.update(merged_segments=mr.segments_after, merge_operations=len(mr.merges),
-               soma_segment=mr.soma_segment, spine_sdf_threshold=f"{mr.spine_sdf_threshold:.6g}")
-    labels, soma, reg = M.regularize_parts(faces, twin, mr.labels, mr.soma_segment, min_faces=opts.min_faces)
-    tree = M.build_part_tree(labels, soma, sdf_values, twin, spine_sdf_percentile=opts.spine_sdf_percentile,
-                             min_spine_faces=opts.min_spine_faces, spine_max_faces=opts.spine_max_faces)
+               merge_rules=dict(_count(r.rule for r in mr.merges)),
+               soma_segment=mr.soma_segment, merge_spine_sdf_threshold=f"{mr.spine_sdf_threshold:.6g}")
+    tree = M.build_part_graph(vertices, faces, twin, mr.labels, mr.soma_segment, sdf_values, areas,
+                              rule=opts.kind_rule(), min_faces=opts.min_faces)
+    reg = tree.report
     log.update(
         regularize_faces_moved=reg.faces_moved,
         regularize_pinches=reg.pinches_fixed,
         regularize_triple_fixes=reg.triple_fixes,
+        regularize_spines_relabelled_dendrite=reg.spines_relabelled_dendrite,
         regularize_merges=len(reg.merges),
         regularize_merge_rules=dict(_count(r for _, _, r in reg.merges)),
+        spine_sdf_threshold=f"{tree.spine_sdf_threshold:.6g}",
         parts=len(tree.kinds),
         part_labels=dict(_count(tree.kinds)),
+        attachment_rule=tree.attachment_rule,
     )
+    for case in reg.cases:
+        log.setdefault("handle_cases", []).append(case)
     done()
 
     done = stage("cut")
@@ -297,32 +315,51 @@ def partition_mesh(
     return result
 
 
-def cut_and_cap(state: MeshState, tree: M.PartTree, opts: PartitionOptions) -> list[Junction]:
-    from .plane import plane_cut  # local import keeps edge-only use light
+def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> list[Junction]:
+    from .cut import junction_loop
+    from .plane import PlaneCutRejected, plane_cut
 
-    order = list(range(1, len(tree.kinds)))
+    specs = tree.junctions
+    loops = [s.vertices for s in specs]
     reasons: dict[int, str] = {}
     normals: dict[int, np.ndarray] = {}
     if opts.cut_mode == "plane":
-        for jid, child in enumerate(order):
-            parent = tree.parent[child]
-            ok, why, normal = plane_cut(state, parent, child, band=opts.plane_band)
-            if ok:
-                normals[jid] = normal
-            else:
-                reasons[jid] = why
+        volumes = _closed_part_volumes(state, specs, len(tree.kinds))
+        for jid, spec in enumerate(specs):
+            try:
+                cur = junction_loop(state, spec.parent, spec.child, loops[jid]).vertices
+                res = plane_cut(state, spec.parent, spec.child, cur, band=opts.plane_band, part_volumes=volumes)
+            except (PlaneCutRejected, RuntimeError) as exc:
+                reasons[jid] = str(exc)
+                continue
+            normals[jid] = res.normal
+            loops[jid] = res.loop_vertices
     junctions = []
-    for jid, child in enumerate(order):
-        parent = tree.parent[child]
+    for jid, spec in enumerate(specs):
         if jid in normals:
-            j = make_cap(state, jid, parent, child, "plane", plane_normal=normals[jid])
+            j = make_cap(state, jid, spec.parent, spec.child, "plane", plane_normal=normals[jid],
+                         vertices=loops[jid], kind=spec.kind)
         else:
-            j = make_cap(state, jid, parent, child, "edge")
+            j = make_cap(state, jid, spec.parent, spec.child, "edge", vertices=loops[jid], kind=spec.kind)
             j.fallback_reason = reasons.get(jid)
         junctions.append(j)
     if opts.check_caps and junctions:
         count_cap_surface_hits(junctions, state)
     return junctions
+
+
+def _closed_part_volumes(state: MeshState, specs, n_parts: int) -> dict:
+    """Volume of every part closed with fan caps on its current loops (for plane-cut checks)."""
+    from .plane import _fan_volume
+
+    t = state.vertices[state.faces]
+    fv = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6.0
+    vol = np.bincount(state.labels, weights=fv, minlength=n_parts).astype(float)
+    for s in specs:
+        cap_parent = _fan_volume(state.vertices[s.vertices])
+        vol[s.parent] += cap_parent
+        vol[s.child] -= cap_parent
+    return dict(enumerate(vol.tolist()))
 
 
 def _count(items):

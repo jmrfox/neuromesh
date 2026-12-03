@@ -3,6 +3,8 @@
 Soma: sphere at the origin.  Dendrites: two cylinders along +x and -x.
 Spines: a thin neck cylinder topped by a spherical head, standing on a
 dendrite.  ``SyntheticNeuron.spines`` records each neck's base and axis.
+``handle_spines`` adds spines with a second neck from the dendrite to the same
+head: a tunnel (handle) through a spine, the shape behind D-9's contacts.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ class SpineSpec:
     neck_length: float
     neck_radius: float
     head_radius: float
+    second_base: np.ndarray | None = None  # base of the second neck (handle spines)
 
     @property
     def neck_top(self) -> np.ndarray:
@@ -44,6 +47,7 @@ def make_synthetic_neuron(
     head_radius: float = 0.55,
     spine_positions: tuple[tuple[int, float, float], ...] = ((+1, 11.0, 0.0), (+1, 17.0, 90.0), (-1, 14.0, 200.0)),
     edge_length: float = 0.25,
+    handle_spines: tuple[tuple[int, float, float], ...] = (),
 ) -> SyntheticNeuron:
     """Build the neuron.  ``spine_positions`` are (side, distance from soma centre, angle in degrees)."""
     from manifold3d import Manifold
@@ -58,7 +62,8 @@ def make_synthetic_neuron(
         tip = Manifold.sphere(dendrite_radius, 48).translate([side * (soma_radius + dendrite_length), 0.0, 0.0])
         body = body + cyl + tip
     spines = []
-    for side, dist, ang in spine_positions:
+    for k, (side, dist, ang) in enumerate(list(spine_positions) + list(handle_spines)):
+        handle = k >= len(spine_positions)
         a = np.deg2rad(ang)
         axis = np.array([0.0, np.cos(a), np.sin(a)])
         base = np.array([side * dist, 0.0, 0.0]) + axis * dendrite_radius
@@ -71,7 +76,16 @@ def make_synthetic_neuron(
         head_c = base + axis * (neck_length + head_radius * 0.8)
         head = Manifold.sphere(head_radius, seg_small * 2).translate(head_c.tolist())
         body = body + neck + head
-        spines.append(SpineSpec(base, axis, neck_length, neck_radius, head_radius))
+        second = None
+        if handle:
+            # second neck: from the dendrite 1.2 further along x, leaning into the head
+            second = np.array([side * (dist + 1.2), 0.0, 0.0]) + axis * dendrite_radius
+            start2 = second - axis * dendrite_radius * 0.5
+            d = head_c - start2
+            neck2 = Manifold.cylinder(float(np.linalg.norm(d)), neck_radius, neck_radius, seg_small)
+            neck2 = neck2.transform(np.hstack([_rotation_to(np.array([0.0, 0.0, 1.0]), d), start2[:, None]]))
+            body = body + neck2
+        spines.append(SpineSpec(base, axis, neck_length, neck_radius, head_radius, second))
     body = body.refine_to_length(edge_length)
     m = body.to_mesh()
     mesh = trimesh.Trimesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts), process=True)

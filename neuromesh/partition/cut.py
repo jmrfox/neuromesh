@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .polygon import cap_geometry, fit_plane, newell_normal, triangulate_loop
+from .polygon import cap_geometry, fit_plane, triangulate_loop
 from .topology import halfedges, trace_loops
 
 
@@ -34,8 +34,9 @@ class Junction:
     perimeter: float
     mode: str  # "plane" or "edge"
     planarity_rms: float  # RMS distance of the loop from its best-fit plane
-    loop_vertices: np.ndarray = field(repr=False)  # global vertex ids, parent's direction
-    cap_triangles: np.ndarray = field(repr=False)  # global vertex ids, facing out of the parent
+    kind: str = "attachment"  # "attachment" (tree edge) or "contact" (extra loop of a handle)
+    loop_vertices: np.ndarray = field(repr=False, default=None)  # global vertex ids, parent's direction
+    cap_triangles: np.ndarray = field(repr=False, default=None)  # global vertex ids, facing out of the parent
     triangulation: str = "earcut"  # or "fan" (an extra centre vertex)
     cap_surface_hits: int = 0  # cap diagonals that pass through the surface
     fallback_reason: str | None = None  # why a requested plane cut fell back to edge
@@ -51,6 +52,7 @@ class Junction:
             "perimeter": float(self.perimeter),
             "mode": self.mode,
             "planarity_rms": float(self.planarity_rms),
+            "kind": self.kind,
         }
 
 
@@ -81,18 +83,33 @@ class MeshState:
         return np.arange(start, start + len(pts))
 
 
-def junction_loop(state: MeshState, parent: int, child: int):
-    """The single boundary loop between ``parent`` and ``child`` (parent's direction)."""
+def pair_loops(state: MeshState, parent: int, child: int):
+    """All boundary loops between ``parent`` and ``child`` (parent's direction)."""
     twin = state.twin
     h = np.arange(len(twin))
     own = state.labels[h // 3]
     other = state.labels[twin // 3]
     hes = h[(own == parent) & (other == child)]
     src, tgt = halfedges(state.faces)
-    loops = trace_loops(hes, src, tgt)
-    if len(loops) != 1:
-        raise RuntimeError(f"parts {parent} and {child} share {len(loops)} boundary loops, expected 1")
-    return loops[0]
+    return trace_loops(hes, src, tgt)
+
+
+def junction_loop(state: MeshState, parent: int, child: int, vertices: np.ndarray | None = None):
+    """The loop between ``parent`` and ``child`` that best matches ``vertices``
+    (or the only one, if ``vertices`` is None)."""
+    loops = pair_loops(state, parent, child)
+    if not loops:
+        raise RuntimeError(f"parts {parent} and {child} share no boundary loop")
+    if vertices is None:
+        if len(loops) != 1:
+            raise RuntimeError(f"parts {parent} and {child} share {len(loops)} loops")
+        return loops[0]
+    want = set(np.asarray(vertices).tolist())
+    score = [len(want & set(l.vertices.tolist())) / len(want | set(l.vertices.tolist())) for l in loops]
+    best = int(np.argmax(score))
+    if score[best] == 0:
+        raise RuntimeError(f"no loop between parts {parent} and {child} matches the junction")
+    return loops[best]
 
 
 def make_cap(
@@ -102,9 +119,11 @@ def make_cap(
     child: int,
     mode: str,
     plane_normal: np.ndarray | None = None,
+    vertices: np.ndarray | None = None,
+    kind: str = "attachment",
 ) -> Junction:
     """Triangulate the parent/child loop once and describe the junction."""
-    loop = junction_loop(state, parent, child)
+    loop = junction_loop(state, parent, child, vertices)
     lv = loop.vertices
     pts = state.vertices[lv]
     tri = triangulate_loop(pts, normal=plane_normal)
@@ -135,6 +154,7 @@ def make_cap(
         loop_vertices=lv,
         cap_triangles=cap_parent,
         triangulation=tri.method,
+        kind=kind,
     )
 
 

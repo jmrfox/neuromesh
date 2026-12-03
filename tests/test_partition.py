@@ -38,6 +38,7 @@ def test_junction_records(synthetic_partition):
         assert parent < child  # parents are numbered before children
         assert np.isclose(rec["equivalent_radius"], np.sqrt(rec["area"] / np.pi))
         assert rec["mode"] in ("plane", "edge")
+        assert rec["kind"] == "attachment"  # genus 0: no contacts
 
 
 def test_spine_junctions_sit_on_the_necks(synthetic_partition, synthetic):
@@ -95,3 +96,77 @@ def test_invalid_cut_mode(synthetic):
 
     with pytest.raises(ValueError, match="cut_mode"):
         partition_mesh(synthetic.mesh, cut_mode="curvy")
+
+
+def test_plane_mode_cuts_are_flat(synthetic_partition):
+    result, _ = synthetic_partition
+    if result.options.cut_mode != "plane":
+        pytest.skip("plane mode only")
+    # every synthetic junction has a clean cross-section: no fallbacks
+    assert all(j.mode == "plane" for j in result.junctions), [j.fallback_reason for j in result.junctions]
+    for j in result.junctions:
+        assert j.planarity_rms < 1e-9
+        tri = j.cap_triangles
+        assert len(tri) > 0
+
+
+def test_plane_caps_match_neck_radius(synthetic_partition, synthetic):
+    result, _ = synthetic_partition
+    if result.options.cut_mode != "plane":
+        pytest.skip("plane mode only")
+    spine_ids = {p.id for p in result.parts if p.label == "spine"}
+    r = synthetic.spines[0].neck_radius
+    for j in result.junctions:
+        if j.parts[1] in spine_ids:
+            # a flat cut across a cylinder of radius r (polygonal, 24 sides)
+            assert 0.95 * r < j.equivalent_radius < 1.05 * r
+
+
+@pytest.fixture(scope="module", params=["edge", "plane"])
+def handle_partition(request):
+    """A spine with two necks to one head: a tunnel through the spine (D-9)."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition import partition_mesh
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
+    return syn, partition_mesh(syn.mesh, cut_mode=request.param)
+
+
+def test_handle_spine_stays_one_spine_with_a_contact(handle_partition):
+    syn, result = handle_partition
+    assert result.checks.ok, result.checks.failures
+    assert Counter(p.label for p in result.parts) == {"soma": 1, "dendrite": 2, "spine": 2}
+    att = [j for j in result.junctions if j.kind == "attachment"]
+    con = [j for j in result.junctions if j.kind == "contact"]
+    assert len(att) == len(result.parts) - 1
+    assert len(con) == 1
+    assert result.checks.contacts == 1
+    # the contact joins the handle spine to its dendrite, at the second neck
+    spec = syn.spines[1]
+    c = con[0]
+    assert result.parts[c.parts[1]].label == "spine"
+    assert np.linalg.norm(c.point - spec.second_base) < 0.6
+    # the attachment of that spine is its other neck
+    a = next(j for j in att if j.parts[1] == c.parts[1])
+    assert np.linalg.norm(a.point - spec.base) < 0.6
+    assert a.area <= c.area  # attachment = smallest cap
+
+
+def test_contact_caps_are_shared(handle_partition):
+    _, result = handle_partition
+    c = next(j for j in result.junctions if j.kind == "contact")
+    parent, child = (result.parts[i] for i in c.parts)
+    s0, n0 = parent.caps[c.id]
+    s1, n1 = child.caps[c.id]
+    tp = parent.mesh.vertices[parent.mesh.faces[s0 : s0 + n0]]
+    tc = child.mesh.vertices[child.mesh.faces[s1 : s1 + n1]]
+    # identical triangles (same vertex sets) ...
+    def key(t):
+        return tuple(sorted(tuple(v) for v in t))
+
+    assert sorted(map(key, tp)) == sorted(map(key, tc))
+    # ... facing opposite ways
+    np.testing.assert_allclose(
+        np.cross(tp[:, 1] - tp[:, 0], tp[:, 2] - tp[:, 0]).sum(0),
+        -np.cross(tc[:, 1] - tc[:, 0], tc[:, 2] - tc[:, 0]).sum(0), atol=1e-12)

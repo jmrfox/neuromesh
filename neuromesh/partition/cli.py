@@ -1,0 +1,130 @@
+"""``neuromesh-partition``: partition a closed neuron mesh into labelled closed parts.
+
+Flags follow neuromesh-cgal's ``mesh_segmentation`` and ``mesh_partition``
+(same names and defaults), plus ``--cut-mode`` and the options new here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from . import merge as M
+from .io import InputMeshError, load_mesh, read_sdf, read_seg, write_sdf
+from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, partition_mesh
+from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS
+from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="neuromesh-partition",
+        description="Partition a closed, single-piece neuron surface mesh into closed soma / dendrite / "
+        "spine parts and write the junction (cut) records that join them.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    io = p.add_argument_group("input and output")
+    io.add_argument("--input", required=True, help="input mesh (OBJ, PLY, STL, anything trimesh reads)")
+    io.add_argument("--output-dir", required=True, help="directory for parts/, parts.json, junctions.json, ...")
+    io.add_argument("--cut-mode", choices=["plane", "edge"], default="plane",
+                    help="flat cuts (fall back to edge per junction) or cuts along mesh edges")
+    io.add_argument("--repair", action="store_true",
+                    help="repair open / non-manifold input (drop bad faces, keep the largest piece, fill holes)")
+    io.add_argument("--allow-open", dest="repair", action="store_true",
+                    help="same as --repair (the C++ flag; open input cannot be partitioned as is)")
+    io.add_argument("--keep-largest", action="store_true", help="keep only the largest connected piece")
+    io.add_argument("--write-sdf", action="store_true", help="also write the SDF sidecar (sdf.sdf) for reuse")
+    io.add_argument("--quiet", action="store_true", help="no progress output")
+
+    sdf = p.add_argument_group("SDF (mesh_segmentation --sdf)")
+    sdf.add_argument("--rays", type=int, default=DEFAULT_RAYS, help="rays cast per face")
+    sdf.add_argument("--cone-angle", type=float, default=DEFAULT_CONE_ANGLE, help="ray cone angle in radians")
+    sdf.add_argument("--no-postprocess", dest="postprocess", action="store_false",
+                     help="disable SDF post-processing (filling, bilateral smoothing, normalization)")
+    sdf.add_argument("--smoothing-window", type=int, default=None,
+                     help="bilateral window in face rings (default: CGAL's sqrt(faces/2000)+1, "
+                     "capped at --max-smoothing-window)")
+    sdf.add_argument("--max-smoothing-window", type=int, default=DEFAULT_MAX_SMOOTHING_WINDOW)
+    sdf.add_argument("--sdf-file", help="read SDF values from this sidecar instead of computing them")
+
+    seg = p.add_argument_group("segmentation (mesh_segmentation --segment)")
+    seg.add_argument("--clusters", type=int, default=DEFAULT_CLUSTERS, help="soft-cluster count")
+    seg.add_argument("--lambda", dest="lam", type=float, default=DEFAULT_LAMBDA, help="graph-cut smoothness")
+    seg.add_argument("--seed", type=int, default=0, help="random seed for the mixture fit")
+    seg.add_argument("--seg-file", help="read graph-cut segment ids from this sidecar instead of segmenting")
+
+    mg = p.add_argument_group("merge and labels (mesh_segmentation --merge)")
+    mg.add_argument("--min-faces", type=int, default=M.DEFAULT_MIN_FACES, help="artifact merge threshold")
+    mg.add_argument("--min-spine-faces", type=int, default=M.DEFAULT_MIN_SPINE_FACES,
+                    help="minimum faces of a spine")
+    mg.add_argument("--bridge-max-faces", type=int, default=M.DEFAULT_BRIDGE_MAX_FACES,
+                    help="bridge/neck merge threshold")
+    mg.add_argument("--spine-sdf-percentile", type=float, default=M.DEFAULT_SPINE_SDF_PERCENTILE,
+                    help="a spine is thinner than this percentile of part median SDFs")
+    mg.add_argument("--max-passes", type=int, default=M.DEFAULT_MAX_PASSES, help="merge iteration limit")
+    mg.add_argument("--soma-id", type=int, default=None, help="soma segment id (default: detect)")
+    mg.add_argument("--soma-rule", choices=["thick_area", "faces"], default="thick_area",
+                    help="soma detection: largest area x median SDF, or the C++ largest-face-count rule")
+    mg.add_argument("--spine-max-area-fraction", type=float, default=M.DEFAULT_SPINE_MAX_AREA_FRACTION,
+                    help="a spine has at most this fraction of the cell's surface area")
+    mg.add_argument("--spine-max-faces", type=int, default=None, help="optional face-count cap for spines")
+    mg.add_argument("--leaf-stub-into-soma", action="store_true",
+                    help="C++ behaviour: merge small thick leaves into the soma (default: keep them)")
+
+    ct = p.add_argument_group("cuts")
+    ct.add_argument("--plane-band", type=float, default=2.0,
+                    help="plane cuts may move the boundary within this many loop radii")
+    ct.add_argument("--no-cap-check", dest="check_caps", action="store_false",
+                    help="skip counting cap diagonals that pass through the surface")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    log = (lambda *a: None) if args.quiet else (lambda *a: print("[neuromesh]", *a, flush=True))
+    t0 = time.perf_counter()
+    try:
+        mesh, report = load_mesh(args.input, repair=args.repair, keep_largest=args.keep_largest)
+    except InputMeshError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    log(f"loaded {args.input}: {report.faces} faces"
+        + (f" (repaired: {report.holes_filled} holes filled, {report.faces_dropped} faces dropped)"
+           if report.repaired else ""))
+    sdf = read_sdf(args.sdf_file, len(mesh.faces)) if args.sdf_file else None
+    segments = read_seg(args.seg_file, len(mesh.faces)) if args.seg_file else None
+    if sdf is None and segments is not None:
+        print("error: --seg-file needs --sdf-file (merging uses SDF values)", file=sys.stderr)
+        return 2
+    result = partition_mesh(
+        mesh, cut_mode=args.cut_mode, sdf=sdf, segments=segments, source=args.input, verbose=not args.quiet,
+        rays=args.rays, cone_angle=args.cone_angle, postprocess=args.postprocess,
+        smoothing_window=args.smoothing_window, max_smoothing_window=args.max_smoothing_window,
+        clusters=args.clusters, lam=args.lam, seed=args.seed,
+        min_faces=args.min_faces, min_spine_faces=args.min_spine_faces, bridge_max_faces=args.bridge_max_faces,
+        spine_sdf_percentile=args.spine_sdf_percentile, max_passes=args.max_passes, soma_id=args.soma_id,
+        soma_rule=args.soma_rule, spine_max_area_fraction=args.spine_max_area_fraction,
+        spine_max_faces=args.spine_max_faces, leaf_stub_into_soma=args.leaf_stub_into_soma,
+        plane_band=args.plane_band, check_caps=args.check_caps,
+    )
+    result.input_report = report
+    out = result.save(args.output_dir)
+    if args.write_sdf:
+        write_sdf(Path(out) / "sdf.sdf", result.sdf)
+    kinds = {k: sum(p.label == k for p in result.parts) for k in ("soma", "dendrite", "spine")}
+    att = sum(j.kind == "attachment" for j in result.junctions)
+    planes = sum(j.mode == "plane" for j in result.junctions)
+    log(f"{len(result.parts)} parts (soma {kinds['soma']}, dendrite {kinds['dendrite']}, spine {kinds['spine']}); "
+        f"{att} attachment + {len(result.junctions) - att} contact junctions, {planes} plane cuts; "
+        f"checks {'PASS' if result.checks.ok else 'FAIL'}; {time.perf_counter() - t0:.0f} s -> {out}")
+    if not result.checks.ok:
+        for f in result.checks.failures:
+            print(f"check failed: {f}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

@@ -11,7 +11,7 @@ import trimesh
 from scipy.sparse.csgraph import connected_components
 
 from .polygon import triangulate_loop
-from .topology import face_adjacency_matrix, halfedges, trace_loops, NonSimpleLoopError
+from .topology import NonSimpleLoopError, halfedges, trace_loops
 
 SDF_HEADER = "# neuromesh-sdf v1"
 SEG_HEADER = "# neuromesh-seg v1"

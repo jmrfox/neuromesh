@@ -19,7 +19,8 @@ class CheckReport:
     r5_junction_records: bool = True
     r6_volume_error: float = 0.0  # relative
     r6_ok: bool = True
-    r7_tree: bool = True
+    r7_tree: bool = True  # attachment junctions form a tree rooted at the soma
+    contacts: int = 0  # contact junctions (extra loops of handles; not part of the tree)
     plane_x_on_cap: bool = True  # plane junctions: X in the cap plane and inside the cap
     failures: list[str] = field(default_factory=list)
 
@@ -35,7 +36,7 @@ class CheckReport:
             f"R3 closed={self.r3_closed} single_piece={self.r3_single_piece}; "
             f"R4 shared_caps={self.r4_shared_caps}; R5 records={self.r5_junction_records} "
             f"plane_X_on_cap={self.plane_x_on_cap}; R6 volume_error={self.r6_volume_error:.3e} "
-            f"ok={self.r6_ok}; R7 tree={self.r7_tree}"
+            f"ok={self.r6_ok}; R7 attachment_tree={self.r7_tree} (contacts {self.contacts})"
         )
 
 
@@ -92,7 +93,8 @@ def check_partition(
             rep.r3_single_piece = False
             rep.failures.append(f"R3 part {i}: more than one piece")
         vols.append(signed_volume(v, f))
-    required = {"id", "parts", "point", "normal", "area", "equivalent_radius", "perimeter", "mode", "planarity_rms"}
+    required = {"id", "parts", "point", "normal", "area", "equivalent_radius", "perimeter", "mode",
+                "planarity_rms", "kind"}
     for rec in junction_records:
         jid = rec.get("id")
         if not required.issubset(rec):
@@ -153,12 +155,13 @@ def check_partition(
     rep.r6_ok = rep.r6_volume_error <= volume_tolerance
     if not rep.r6_ok:
         rep.failures.append(f"R6 volume error {rep.r6_volume_error:.3%}")
-    # R7: tree rooted at the soma.
+    # R7: the attachment junctions form a tree rooted at the soma; contacts are extra.
     n_parts = len(part_meshes)
-    edges = [tuple(r["parts"]) for r in junction_records]
+    edges = [tuple(r["parts"]) for r in junction_records if r.get("kind", "attachment") == "attachment"]
+    rep.contacts = sum(r.get("kind") == "contact" for r in junction_records)
     if len(edges) != n_parts - 1:
         rep.r7_tree = False
-        rep.failures.append(f"R7: {len(edges)} junctions for {n_parts} parts")
+        rep.failures.append(f"R7: {len(edges)} attachment junctions for {n_parts} parts")
     adj: dict[int, list[int]] = {i: [] for i in range(n_parts)}
     for a, b in edges:
         adj[a].append(b)
@@ -173,7 +176,7 @@ def check_partition(
                 dq.append(y)
     if len(seen) != n_parts:
         rep.r7_tree = False
-        rep.failures.append("R7: junction graph is not connected")
+        rep.failures.append("R7: attachment junctions do not connect every part to the soma")
     return rep
 
 
