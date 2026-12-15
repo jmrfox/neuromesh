@@ -1,4 +1,4 @@
-"""``partition_mesh``: SDF -> segment -> merge + label -> cut + cap."""
+"""``partition_mesh``: SDF -> segment -> merge + label [-> point guidance] -> cut + cap."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from . import merge as M
 from .checks import CheckReport, check_partition, signed_volume
 from .cut import Junction, MeshState, assemble_parts, count_cap_surface_hits, make_cap
 from .io import InputReport, validate_mesh, write_obj, write_seg
+from . import points as PT
 from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS, compute_sdf, default_window
 from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA, segment_from_sdf
 from .topology import twin_halfedges
@@ -62,6 +63,12 @@ class PartitionOptions:
     # plane cut
     plane_band: float = 2.0  # search radius around the loop, in loop radii
     check_caps: bool = True
+    # point guidance (D-21; only with ``points``)
+    point_max_distance: float = PT.DEFAULT_MAX_DISTANCE  # mesh units; farther points are outliers
+    point_tie_distance: float = PT.DEFAULT_TIE_DISTANCE  # a point's own section may be this much farther than the nearest surface
+    point_beta: float = PT.DEFAULT_BETA  # random walker: crease weight
+    point_gamma: float = PT.DEFAULT_GAMMA  # random walker: thickness-jump weight
+    point_pixel_nm: float = PT.DEFAULT_PIXEL_NM  # mesh unit in nm, for reporting distances only
 
     def merge_options(self) -> M.MergeOptions:
         return M.MergeOptions(
@@ -99,6 +106,7 @@ class Part:
     area: float
     mean_sdf: float
     caps: dict[int, tuple[int, int]]  # junction id -> (first face, count) in mesh.faces
+    section: str | None = None  # D-21: annotated section ("soma", "dendrite 3", "spine TS28"), None if none
 
     @property
     def filename(self) -> str:
@@ -120,6 +128,7 @@ class PartitionResult:
     timings: dict = field(default_factory=dict)
     mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
     tunnels_moved: list[str] = field(default_factory=list)  # D-16 merges that put a tunnel in a soma/dendrite part
+    point_records: list[dict] | None = None  # D-21: one record per annotated point (points.json)
 
     def run_checks(self) -> CheckReport:
         self.checks = check_partition(
@@ -128,11 +137,23 @@ class PartitionResult:
             [j.to_record() for j in self.junctions],
             self.input_volume,
             labels=[p.label for p in self.parts],
+            sections=[p.section for p in self.parts] if self.point_records is not None else None,
         )
+        if self.point_records is not None:
+            bad = [r for r in self.point_records if r["used"] and not r["agrees"] and not r["unresolved"]]
+            if bad:
+                self.checks.points_agree = False
+                self.checks.failures += [
+                    f"D-21 point {r['row']} ({r['object_name']}): on part {r['part']} "
+                    f"({r['part_section']}), not {r['section']}" for r in bad]
         if self.tunnels_moved:
             self.checks.no_tunnel_moved = False
             self.checks.failures += self.tunnels_moved
         self.checks.warnings = [_warning_text(w) for w in self.mixed_part_warnings]
+        if self.point_records is not None:
+            self.checks.warnings += [
+                f"D-21 point {r['row']} ({r['object_name']}) unresolved: {r['unresolved']}"
+                for r in self.point_records if r["used"] and r["unresolved"] and not r["agrees"]]
         return self.checks
 
     def save(self, out_dir: str | os.PathLike) -> Path:
@@ -151,6 +172,7 @@ class PartitionResult:
                 "volume": float(p.volume),
                 "area": float(p.area),
                 "mean_sdf": float(p.mean_sdf),
+                "section": p.section,
                 "file": f"parts/{p.filename}",
                 "caps": [
                     {"junction": int(j), "first_face": int(s), "face_count": int(k)}
@@ -164,6 +186,11 @@ class PartitionResult:
             json.dumps({"junctions": [j.to_record() for j in self.junctions]}, indent=2)
         )
         write_seg(out / "segment.seg", self.face_parts)
+        pj = out / "points.json"
+        if self.point_records is not None:
+            pj.write_text(json.dumps({"points": self.point_records}, indent=1))
+        elif pj.exists():
+            pj.unlink()
         (out / "partition_log.txt").write_text(self.log_text())
         return out
 
@@ -214,13 +241,16 @@ def partition_mesh(
     segments: np.ndarray | None = None,
     source: str = "<mesh>",
     verbose: bool = False,
+    points: PT.AnnotatedPoints | None = None,
     **options,
 ) -> PartitionResult:
     """Partition a closed, single-piece neuron surface into labelled closed parts.
 
     ``sdf`` / ``segments`` may be given (per face of the validated mesh) to skip
-    those stages, e.g. from C++ ``.sdf``/``.seg`` sidecars.  Other keyword
-    arguments are ``PartitionOptions`` fields.
+    those stages, e.g. from C++ ``.sdf``/``.seg`` sidecars.  ``points`` (D-21):
+    labelled points (see ``neuromesh.partition.points``) that decide the parts:
+    every point within ``point_max_distance`` of the surface ends up on a part of
+    its own section.  Other keyword arguments are ``PartitionOptions`` fields.
     """
     if cut_mode not in CUT_MODES:
         raise ValueError(f"cut_mode must be one of {CUT_MODES}, got {cut_mode!r}")
@@ -303,11 +333,20 @@ def partition_mesh(
         key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
         log.setdefault(key, []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    guidance = None
+    if points is not None:
+        done()
+        done = stage("points")
+        tree, guidance = _guide(vertices, faces, twin, sdf_values, areas, tree, points, opts, log)
     tunnels_moved = _tunnels_moved(faces, tree)
     done()
 
     done = stage("cut")
     state = MeshState(vertices, faces, tree.labels)
+    if guidance is not None:
+        used = np.flatnonzero(guidance.used)
+        used = used[~np.isin(used, list(guidance.unresolved))]
+        state.pins = (guidance.seed_position[used], tree.labels[guidance.seed_face[used]])
     junctions = cut_and_cap(state, tree, opts)
     done()
 
@@ -330,6 +369,7 @@ def partition_mesh(
             volume=signed_volume(pv, pf), area=float(m.area),
             mean_sdf=float(np.average(face_sdf[sel], weights=area_w)) if area_w.sum() > 0 else 0.0,
             caps=caps,
+            section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
         ))
     empty_in_seg: list[int] = []
     face_parts = _labels_on_input(state, len(faces), empty_in_seg)
@@ -351,12 +391,138 @@ def partition_mesh(
     log["tunnels_in_non_spine"] = sum(w.get("tunnels", 0) for w in mixed)
     done()
 
+    point_records = None
+    if guidance is not None:
+        done = stage("point_check")
+        point_records = _point_records(state, parts, guidance, points, opts, log)
+        done()
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
-                             log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved)
+                             log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved,
+                             point_records=point_records)
     done = stage("checks")
     result.run_checks()
     done()
     return result
+
+
+def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, points, opts, log):
+    """D-21: spread the points' sections over the surface and rebuild the part graph from them.
+
+    The shape-based partition (``shape_tree``) still supplies the spines that hold no
+    point; everything else follows the points."""
+    log["shape_parts"] = dict(_count(shape_tree.kinds))  # the shape-only partition the guidance starts from
+    g = PT.guide_labels(vertices, faces, twin, sdf_values, points, shape_labels=shape_tree.labels,
+                        shape_kinds=shape_tree.kinds, max_distance=opts.point_max_distance,
+                        tie_distance=opts.point_tie_distance, beta=opts.point_beta, gamma=opts.point_gamma,
+                        min_piece_faces=opts.min_faces)
+    annotated = g.names[: g.n_annotated]
+    if PT.SOMA not in annotated:
+        raise PT.PointsError("point guidance needs soma points (a section named soma)")
+    soma = annotated.index(PT.SOMA)
+    tree = M.build_part_graph(vertices, faces, twin, g.labels, soma, sdf_values, areas,
+                              rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
+                              seed_section=g.seed_section, section_kinds=[PT.section_kind(s) for s in annotated])
+    reg = tree.report
+    out = np.flatnonzero(~g.used)
+    nm = opts.point_pixel_nm
+    log.update(
+        points_source=points.source,
+        points_total=len(points),
+        points_used=int(g.used.sum()),
+        points_outliers=len(out),
+        point_max_distance=f"{opts.point_max_distance:g} ({opts.point_max_distance * nm:.0f} nm)",
+        point_distance_median=f"{np.median(g.snap.distance[g.used]):.3g} ({np.median(g.snap.distance[g.used]) * nm:.0f} nm)",
+        point_sections=g.n_annotated,
+        point_unannotated_spines=len(g.names) - g.n_annotated,
+        point_seed_conflicts=g.seed_conflicts,
+        point_islands_moved=g.islands_moved,
+        point_tie_distance=f"{opts.point_tie_distance:g} ({opts.point_tie_distance * nm:.0f} nm)",
+        point_resnapped=[f"row {i + 2} {points.sections[i]}" for i in g.resnapped],
+        points_unresolved=len(g.unresolved),
+        point_split_sections=g.split_sections,
+        point_walk=f"random walker, beta {opts.point_beta:g} gamma {opts.point_gamma:g}",
+        parts=len(tree.kinds),
+        part_labels=dict(_count(tree.kinds)),
+        regularize_faces_moved=reg.faces_moved,
+        regularize_pinches=reg.pinches_fixed,
+        regularize_triple_fixes=reg.triple_fixes,
+        regularize_merges=len(reg.merges),
+        regularize_merge_rules=dict(_count(r for _, _, r in reg.merges)),
+    )
+    outliers = {}
+    for i in out.tolist():
+        outliers.setdefault(points.sections[i], []).append(round(float(g.snap.distance[i]), 1))
+    log["point_outliers_by_section"] = outliers
+    for key in ("spine_merges", "handle_cases"):
+        log.pop(key, None)
+    for case in reg.cases:
+        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
+        log.setdefault(key, []).append(case)
+    log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    sec_parts: dict[str, list[int]] = {}
+    for i, s in enumerate(tree.sections):
+        if s >= 0:
+            sec_parts.setdefault(annotated[s], []).append(i)
+    log["point_section_parts"] = sec_parts
+    missing = [s for s in annotated if s not in sec_parts]
+    if missing:
+        log["point_sections_without_part"] = missing
+    return tree, g
+
+
+def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict]:
+    """Where each point ends up on the final parts' surfaces (caps excluded).
+
+    A point agrees if the nearest spot of its own section's parts is no farther than its
+    nearest surface spot plus ``point_tie_distance`` (its localization error); with the
+    nearest spot itself on its section it agrees strictly."""
+    snap = PT.snap_points(state.vertices, state.faces, points.xyz)
+    section_of = [p.section for p in parts]
+    by_section: dict[str, np.ndarray] = {}
+    recs = []
+    for i in range(len(points)):
+        cand = sorted({int(state.labels[f]) for f in snap.candidates[i]})
+        want = points.sections[i]
+        good = [q for q in cand if section_of[q] == want]
+        part = good[0] if good else cand[0]
+        d_own = float(snap.distance[i]) if good else None
+        if not good and g.used[i]:
+            if want not in by_section:
+                ids = [q for q, sec in enumerate(section_of) if sec == want]
+                by_section[want] = np.flatnonzero(np.isin(state.labels, ids))
+            fs = by_section[want]
+            if len(fs):
+                V, F = state.vertices, state.faces
+                q = PT._closest_on_triangles(np.repeat(points.xyz[i][None], len(fs), 0), V[F[fs, 0]],
+                                             V[F[fs, 1]], V[F[fs, 2]])
+                d = np.linalg.norm(q - points.xyz[i], axis=1)
+                j = int(np.argmin(d))
+                d_own = float(d[j])
+                if d_own <= snap.distance[i] + opts.point_tie_distance:
+                    part = int(state.labels[fs[j]])
+                    good = [part]
+        recs.append({
+            "row": i + 2,  # line in the CSV (header is line 1)
+            "object_name": points.names[i],
+            "section": want,
+            "distance": round(float(snap.distance[i]), 3),
+            "distance_nm": round(float(snap.distance[i]) * opts.point_pixel_nm, 1),
+            "distance_to_section": None if d_own is None else round(d_own, 3),
+            "outside": bool(snap.outside[i]),
+            "used": bool(g.used[i]),
+            "unresolved": g.unresolved.get(i),
+            "part": part,
+            "part_label": parts[part].label,
+            "part_section": section_of[part],
+            "agrees": bool(good),
+        })
+    used = [r for r in recs if r["used"]]
+    log["point_unresolved"] = [f"row {r['row']} {r['section']}: {r['unresolved']}" for r in used if r["unresolved"]]
+    near = sum(r["agrees"] and r["distance_to_section"] == r["distance"] for r in used)
+    log["points_agreeing"] = (f"{sum(r['agrees'] for r in used)} of {len(used)} ({near} on their nearest spot, "
+                              f"{sum(r['agrees'] for r in used) - near} within the tie distance; "
+                              f"{sum(bool(r['unresolved']) for r in used)} unresolved)")
+    return recs
 
 
 def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:

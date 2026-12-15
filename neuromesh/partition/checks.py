@@ -26,6 +26,9 @@ class CheckReport:
     # D-16 merges added no tunnel to a soma/dendrite part (set by the pipeline; not
     # checkable from saved files, which don't record merges)
     no_tunnel_moved: bool = True
+    # D-21: every annotated point (not an outlier) lies on a part of its own section
+    # (set by the pipeline when points are given)
+    points_agree: bool = True
     failures: list[str] = field(default_factory=list)
     # possible mixed parts (D-13): reported, never a failure; see neuromesh.partition.mixed
     warnings: list[str] = field(default_factory=list)
@@ -35,7 +38,7 @@ class CheckReport:
         return (
             self.r3_closed and self.r3_single_piece and self.r4_shared_caps and self.r5_junction_records
             and self.r6_ok and self.r7_tree and self.plane_x_on_cap and self.spines_separate
-            and self.no_tunnel_moved
+            and self.no_tunnel_moved and self.points_agree
         )
 
     def summary(self) -> str:
@@ -44,7 +47,8 @@ class CheckReport:
             f"R4 shared_caps={self.r4_shared_caps}; R5 records={self.r5_junction_records} "
             f"plane_X_on_cap={self.plane_x_on_cap}; R6 volume_error={self.r6_volume_error:.3e} "
             f"ok={self.r6_ok}; R7 attachment_tree={self.r7_tree} (contacts {self.contacts}); "
-            f"spines_separate={self.spines_separate} no_tunnel_moved={self.no_tunnel_moved}"
+            f"spines_separate={self.spines_separate} no_tunnel_moved={self.no_tunnel_moved} "
+            f"points_agree={self.points_agree}"
         )
 
 
@@ -110,9 +114,12 @@ def check_partition(
     input_volume: float,
     volume_tolerance: float = 0.005,
     labels: list[str] | None = None,
+    sections: list[str | None] | None = None,
 ) -> CheckReport:
     """Run R3-R7, and with ``labels`` (soma / dendrite / spine per part) the D-15 check
     that no two spine parts share a boundary: a spine touches only the soma or dendrites.
+    With ``sections`` (annotated section per part, None if none; D-21), two spines that
+    both carry an annotated section may touch.
 
     ``part_meshes[i]`` is (vertices, faces) of part i as written; ``cap_ranges[i]``
     maps junction id -> (first face, face count) of that junction's cap in part i.
@@ -192,6 +199,8 @@ def check_partition(
         for rec in junction_records:
             ps = rec.get("parts", ())
             if len(ps) == 2 and all(0 <= q < len(labels) and labels[q] == "spine" for q in ps):
+                if sections is not None and all(q < len(sections) and sections[q] for q in ps):
+                    continue  # D-21: annotated spines may touch
                 rep.spines_separate = False
                 rep.failures.append(f"D-15 junction {rec.get('id')}: spines {ps[0]} and {ps[1]} touch "
                                     f"({rec.get('kind')})")
@@ -271,10 +280,12 @@ def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:
     out = Path(out_dir)
     parts = json.loads((out / "parts.json").read_text())
     junctions = json.loads((out / "junctions.json").read_text())["junctions"]
-    meshes, caps, labels = [], [], []
+    meshes, caps, labels, sections = [], [], [], []
     for rec in sorted(parts["parts"], key=lambda r: r["id"]):
         labels.append(rec.get("label"))
+        sections.append(rec.get("section"))
         m = trimesh.load(out / rec["file"], process=False)
         meshes.append((np.asarray(m.vertices), np.asarray(m.faces)))
         caps.append({c["junction"]: (c["first_face"], c["face_count"]) for c in rec["caps"]})
-    return check_partition(meshes, caps, junctions, parts["input_volume"], volume_tolerance, labels=labels)
+    return check_partition(meshes, caps, junctions, parts["input_volume"], volume_tolerance, labels=labels,
+                            sections=sections)

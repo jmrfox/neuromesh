@@ -370,7 +370,7 @@ def resolve_fov_box(vertices: np.ndarray, fov_box, margin: float) -> tuple[np.nd
 
 class _Regularizer:
     def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule,
-                 vertices=None, merge_dents=True):
+                 vertices=None, merge_dents=True, seed_section=None, section_kinds=None):
         self.faces = np.asarray(faces, dtype=np.int64)
         self.twin = twin
         self.src, self.tgt = halfedges(self.faces)
@@ -393,15 +393,50 @@ class _Regularizer:
         self.fov_box = None
         if rule.fov_box is not None and self.vertices is not None:
             self.fov_box = resolve_fov_box(self.vertices, rule.fov_box, rule.fov_margin)
+        # D-21 (point guidance): seed faces carry an annotated section and never change
+        # part; parts of two different sections are never merged; annotated parts take
+        # their section's kind.
+        self.guided = seed_section is not None
+        self.seed_section = (np.full(len(self.labels), -1, dtype=np.int64) if seed_section is None
+                             else np.asarray(seed_section, dtype=np.int64))
+        self.locked = self.seed_section >= 0
+        self.section_kinds = list(section_kinds or [])
 
     # -- helpers ----------------------------------------------------------------
 
     def sizes(self):
         return np.bincount(self.labels, minlength=int(self.labels.max()) + 1)
 
+    def part_sections(self) -> np.ndarray:
+        """Annotated section per part: -1 none, -2 two or more (never produced by merges)."""
+        n = int(self.labels.max()) + 1
+        out = np.full(n, -1, dtype=np.int64)
+        if not self.locked.any():
+            return out
+        pairs = np.unique(np.stack([self.labels[self.locked], self.seed_section[self.locked]], 1), axis=0)
+        for p, s in pairs.tolist():
+            out[p] = s if out[p] == -1 else -2
+        return out
+
+    def may_merge(self, a: int, b: int, ps: np.ndarray | None = None) -> bool:
+        """Merging parts a and b keeps at most one annotated section in the result."""
+        if not self.guided:
+            return True
+        ps = self.part_sections() if ps is None else ps
+        sa = int(ps[a]) if a < len(ps) else -1
+        sb = int(ps[b]) if b < len(ps) else -1
+        return sa == -1 or sb == -1 or sa == sb
+
+    def annotated(self, i: int, ps: np.ndarray | None = None) -> bool:
+        ps = self.part_sections() if ps is None else ps
+        return self.guided and i < len(ps) and ps[i] != -1
+
     def merge(self, source: int, target: int, rule: str):
         if source == self.soma:
             source, target = target, source
+        if self.guided and not self.may_merge(source, target):
+            raise RuntimeError(f"internal: merge of parts {source} and {target} ({rule}) would join two "
+                               "annotated sections")
         self.labels[self.labels == source] = target
         self.report.merges.append((int(source), int(target), rule))
 
@@ -419,17 +454,18 @@ class _Regularizer:
             if not small:
                 break
             pairs, counts = _boundary_pairs(self.labels, self.twin)
+            ps = self.part_sections()
             best: dict[int, tuple[int, int]] = {}
             for (a, b), c in zip(pairs.tolist(), counts.tolist()):
                 for x, y in ((a, b), (b, a)):
-                    if c > best.get(x, (-1, 0))[1]:
+                    if c > best.get(x, (-1, 0))[1] and self.may_merge(x, y, ps):
                         best[x] = (y, c)
             done = set()
             for s in sorted(small, key=lambda i: sizes[i]):
                 if s in done or s not in best:
                     continue
                 t = best[s][0]
-                if t in done:
+                if t in done or not self.may_merge(s, t):
                     continue
                 self.merge(s, t, "fragment")
                 done.update((s, t))
@@ -465,6 +501,8 @@ class _Regularizer:
             first = n[np.arange(len(cand)), np.argmax(d, axis=1)]
             same = np.where(d, n == first[:, None], True).all(1)
             cand, first = cand[same], first[same]
+            free = ~self.locked[cand]  # seed faces (D-21) keep their part
+            cand, first = cand[free], first[free]
             # flip an independent set (no two candidates sharing an edge)
             taken = np.zeros(len(self.labels), dtype=bool)
             flip = []
@@ -497,6 +535,14 @@ class _Regularizer:
             # Majority label in the fan; ties go to the bigger part.
             order = np.lexsort((sizes[vals], cnt))
             target = vals[order[-1]]
+            held = np.unique(labs[self.locked[fan]])  # D-21: seed faces keep their part
+            if len(held) > 1:
+                raise RuntimeError(
+                    f"annotated points of two sections meet at one pinched vertex ({v}): "
+                    "cannot separate them; check the points near "
+                    f"{np.round(self.vertices[v], 1).tolist() if self.vertices is not None else v}")
+            if len(held) == 1:
+                target = held[0]
             change = fan[labs != target]
             self.labels[change] = target
             moved += len(change)
@@ -538,13 +584,35 @@ class _Regularizer:
                 continue
             touched |= involved
             dominant = int(vals[np.argmax(cnt)])
+            # D-21: where point guidance put a soma/dendrite border across a spine's base,
+            # moving one ring of faces only shifts the crossing; when the same junction
+            # comes back, the move reaches one ring further each time.
+            rings = 1
+            if self.guided:
+                key = (part, frozenset(vals.tolist()))
+                rounds = self.__dict__.setdefault("_triple_rounds", {})
+                rounds[key] = rounds.get(key, 0) + 1
+                rings = rounds[key]
             for minor in vals.tolist():
                 if minor == dominant:
                     continue
                 he = loop.halfedges[nb == minor]
                 verts = np.unique(np.concatenate([self.src[he], self.tgt[he]]))
-                faces = np.unique(self.vf[verts].indices)
-                faces = faces[self.labels[faces] == minor]
+                near = np.unique(self.vf[verts].indices)
+                faces = near[self.labels[near] == minor]
+                for _ in range(rings - 1):
+                    grow = np.unique(self.vf[np.unique(self.faces[faces])].indices)
+                    faces = grow[self.labels[grow] == minor]
+                    near = np.union1d(near, grow)
+                if self.locked[faces].any():
+                    # D-21: seed faces keep their part.  Give the stretch to the minor
+                    # neighbour instead (this part stops touching it there), if free.
+                    own = near[self.labels[near] == part]
+                    if not self.locked[own].any() and len(own) < (self.labels == part).sum():
+                        self.labels[own] = minor
+                        self.report.faces_moved += len(own)
+                        continue
+                    faces = faces[~self.locked[faces]]
                 self.labels[faces] = dominant
                 self.report.faces_moved += len(faces)
             self.report.triple_fixes += 1
@@ -553,7 +621,31 @@ class _Regularizer:
     # -- kinds and handles (D-9) ---------------------------------------------
 
     def kinds(self) -> list[str]:
-        """Provisional soma / dendrite / spine kind of every current part."""
+        """Provisional soma / dendrite / spine kind of every current part.  With point
+        guidance (D-21) an annotated part takes its section's kind; the rules below
+        label the rest, treating annotated dendrites as processes and annotated spines
+        as spines."""
+        if not self.guided:
+            return self._kinds()
+        ps = self.part_sections()
+        ann = {i: self.section_kinds[s] for i, s in enumerate(ps.tolist()) if s >= 0}
+        n = len(ps)
+        for i, k in ann.items():
+            sel = self.labels == i
+            if k == SPINE:
+                self.forced_spine[sel] = True
+                self.forced_dendrite[sel] = False
+            elif i != self.soma:
+                self.forced_dendrite[sel] = True
+                self.forced_spine[sel] = False
+        out = self._kinds()
+        for i, k in ann.items():
+            if i != self.soma:
+                out[i] = DENDRITE if k == SOMA else k  # a second soma piece: see pipeline log
+        out[self.soma] = SOMA
+        return out[:n] if len(out) > n else out
+
+    def _kinds(self) -> list[str]:
         n = int(self.labels.max()) + 1
         med = _medians(self.labels, self.sdf, n)
         cnt = np.bincount(self.labels, minlength=n)
@@ -670,9 +762,12 @@ class _Regularizer:
         """D-9.5: adjacent spine-labelled parts are pieces of one spine: merge them."""
         pairs, _, _ = self._adjacency()
         sizes = self.sizes()
+        ps = self.part_sections()
         touched: set[int] = set()
         did = False
         for a, b in pairs.tolist():
+            if not self.may_merge(a, b, ps):
+                continue  # D-21: two annotated spines may touch
             if kinds[a] == SPINE and kinds[b] == SPINE and a not in touched and b not in touched:
                 small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
                 self._case("spine_chunks_merged", small, big)
@@ -697,7 +792,8 @@ class _Regularizer:
         orphans = [i for i in range(n) if kinds[i] != SPINE and i not in reach]
         if not orphans:
             return False
-        bridge = {y for o in orphans for y in adj[o] if kinds[y] == SPINE}
+        ps = self.part_sections()
+        bridge = {y for o in orphans for y in adj[o] if kinds[y] == SPINE and not self.annotated(y, ps)}
         for b in bridge:
             self.forced_dendrite[self.labels == b] = True
         self.report.spines_relabelled_dendrite += len(bridge)
@@ -716,12 +812,14 @@ class _Regularizer:
             if part < other:
                 seen[(part, other)].append(loop)
         sizes = self.sizes()
+        ps = self.part_sections()
         did = False
         touched: set[int] = set()
         for (a, b), ls in seen.items():
             if len(ls) < 2 or SPINE in (kinds[a], kinds[b]) or a in touched or b in touched:
                 continue  # (touched: merged earlier in this pass, so ``loops`` is stale for it)
-            small_parts = [x for x in (a, b) if kinds[x] == DENDRITE and self._small(x)]
+            small_parts = [x for x in (a, b) if kinds[x] == DENDRITE and self._small(x)
+                           and not self.annotated(x, ps)]
             if small_parts:
                 if did:
                     continue  # relabel on the next, fresh pass
@@ -733,6 +831,11 @@ class _Regularizer:
                 if key not in self._reported:
                     self._reported.add(key)
                     self._case("handle_soma_dendrite_kept_as_contact", a, b)
+                continue
+            if not self.may_merge(a, b, ps):
+                if key not in self._reported:
+                    self._reported.add(key)
+                    self._case("handle_between_sections_kept_as_contact", a, b)
                 continue
             self._case("handle_dendrite_dendrite_merged", a, b)
             small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
@@ -750,8 +853,8 @@ class _Regularizer:
         parent = {self.soma: -1}
         depth = {self.soma: 0}
         dq = deque([self.soma])
-        extra = None
-        while dq and extra is None:
+        extras = []  # non-tree edges, in the order the BFS meets them
+        while dq:
             x = dq.popleft()
             for y in sorted(adj[x]):
                 if y not in nsset:
@@ -759,36 +862,44 @@ class _Regularizer:
                 if y not in parent:
                     parent[y], depth[y] = x, depth[x] + 1
                     dq.append(y)
-                elif parent[x] != y and parent.get(y) != x:
-                    extra = (x, y)
-                    break
-        if extra is None:
-            return False
-        # cycle = path x -> lca -> y plus edge (x, y)
-        x, y = extra
-        px, py = [x], [y]
-        while px[-1] != py[-1]:
-            if depth[px[-1]] >= depth[py[-1]]:
-                px.append(parent[px[-1]])
-            else:
-                py.append(parent[py[-1]])
-        cycle = px + py[-2::-1]
-        edges = list(zip(cycle, cycle[1:] + cycle[:1]))
+                elif parent[x] != y and parent.get(y) != x and (y, x) not in extras:
+                    extras.append((x, y))
+            if extras and not self.guided:
+                break  # unguided: the first cycle is always fixable
         sizes = self.sizes()
-        small_parts = [x for x in cycle if kinds[x] == DENDRITE and self._small(x)]
-        if small_parts:
-            x = min(small_parts, key=lambda q: sizes[q])
-            i = cycle.index(x)
-            self._force_spine(x, cycle[i - 1], "cycle_small_part_relabelled_spine")
+        ps = self.part_sections()
+        for x, y in extras:
+            # cycle = path x -> lca -> y plus edge (x, y)
+            px, py = [x], [y]
+            while px[-1] != py[-1]:
+                if depth[px[-1]] >= depth[py[-1]]:
+                    px.append(parent[px[-1]])
+                else:
+                    py.append(parent[py[-1]])
+            cycle = px + py[-2::-1]
+            edges = list(zip(cycle, cycle[1:] + cycle[:1]))
+            small_parts = [q for q in cycle if kinds[q] == DENDRITE and self._small(q) and not self.annotated(q, ps)]
+            if small_parts:
+                q = min(small_parts, key=lambda q: sizes[q])
+                i = cycle.index(q)
+                self._force_spine(q, cycle[i - 1], "cycle_small_part_relabelled_spine")
+                return True
+            dd = [(a, b) for a, b in edges if kinds[a] == DENDRITE and kinds[b] == DENDRITE
+                  and self.may_merge(a, b, ps)]
+            if not dd:
+                if self.guided:  # D-21: a cycle through annotated sections stays; extra loops become contacts
+                    key = ("cycle", tuple(sorted(cycle)))
+                    if key not in self._reported:
+                        self._reported.add(key)
+                        self._case("cycle_between_sections_kept_as_contact", x, y)
+                    continue
+                raise RuntimeError(f"cycle through parts {cycle} has no dendrite-dendrite edge to merge")
+            a, b = min(dd, key=lambda e: min(sizes[e[0]], sizes[e[1]]))
+            self._case("cycle_through_soma_dendrite_merged", a, b)
+            small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
+            self.merge(small, big, "dendrite_cycle")
             return True
-        dd = [(a, b) for a, b in edges if kinds[a] == DENDRITE and kinds[b] == DENDRITE]
-        if not dd:
-            raise RuntimeError(f"cycle through parts {cycle} has no dendrite-dendrite edge to merge")
-        a, b = min(dd, key=lambda e: min(sizes[e[0]], sizes[e[1]]))
-        self._case("cycle_through_soma_dendrite_merged", a, b)
-        small, big = (a, b) if sizes[a] <= sizes[b] else (b, a)
-        self.merge(small, big, "dendrite_cycle")
-        return True
+        return False
 
     def merge_small_spines(self, loops, kinds) -> bool:
         """D-16: a spine smaller than ``spine_min_area_fraction`` of the surface joins the
@@ -802,9 +913,10 @@ class _Regularizer:
             return False
         area = np.bincount(self.labels, weights=self.face_areas, minlength=len(kinds))
         limit = frac * float(self.face_areas.sum())
+        ps = self.part_sections()
         per_part: dict[int, list] = defaultdict(list)
         for part, loop, nb in loops:
-            if kinds[part] == SPINE and area[part] < limit:
+            if kinds[part] == SPINE and area[part] < limit and not self.annotated(part, ps):  # D-21: kept
                 per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
         did = False
         for part, ls in sorted(per_part.items()):
@@ -850,9 +962,10 @@ class _Regularizer:
         if self.fov_box is None:
             return False
         (lo, hi), tol = self.fov_box
+        ps = self.part_sections()
         per_part: dict[int, list] = defaultdict(list)
         for part, loop, nb in loops:
-            if kinds[part] == SPINE:
+            if kinds[part] == SPINE and not self.annotated(part, ps):  # D-21: annotated spines are real
                 per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
         did = False
         for part, ls in sorted(per_part.items()):
@@ -894,7 +1007,7 @@ class _Regularizer:
             if len(ls) != 1 or part == self.soma:
                 continue
             loop, nb = ls[0]
-            if part in touched or nb in touched:
+            if part in touched or nb in touched or not self.may_merge(part, nb):
                 continue
             pts = V[loop.vertices]
             c = pts.mean(axis=0)
@@ -1168,6 +1281,7 @@ class PartGraph:
     spine_sdf_threshold: float
     report: RegularizeReport
     small_spine_faces: np.ndarray | None = None  # faces D-16 (small spines) and D-20 (FOV caps) merged into a soma/dendrite part
+    sections: list[int] | None = None  # D-21: annotated section index per part (-1 none)
     attachment_rule: str = ("spine parent = the neighbour sharing the most boundary with it; attachment = the "
                              "smallest loop to that neighbour (tie: lowest median SDF of the spine faces on the loop)")
 
@@ -1189,6 +1303,8 @@ def build_part_graph(
     rule: KindRule | None = None,
     min_faces: int = DEFAULT_MIN_FACES,
     merge_dents: bool = True,
+    seed_section: np.ndarray | None = None,
+    section_kinds: list[str] | None = None,
 ) -> PartGraph:
     """Regularize part boundaries, label parts and choose attachment/contact junctions (D-9).
 
@@ -1199,13 +1315,20 @@ def build_part_graph(
     - Handles among soma/dendrite parts are reported; dendrite-dendrite ones are
       merged, soma ones kept as contacts.  Nothing is ever merged into the soma.
     - Attachment junctions form a tree rooted at the soma.
+
+    ``seed_section`` (D-21, point guidance): annotated section per face (-1: none).
+    Those faces keep their part, parts of two sections are never merged, and an
+    annotated part takes its kind from ``section_kinds``.  Two annotated spines may
+    touch; a spine with no soma/dendrite neighbour attaches to a spine.
     """
     rule = rule or KindRule()
     report = RegularizeReport()
     r = _Regularizer(np.asarray(faces), twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report,
-                     sdf=sdf, face_areas=face_areas, rule=rule, vertices=vertices, merge_dents=merge_dents)
+                     sdf=sdf, face_areas=face_areas, rule=rule, vertices=vertices, merge_dents=merge_dents,
+                     seed_section=seed_section, section_kinds=section_kinds)
     lab, soma, kinds, loops = r.run()
     n = len(kinds)
+    part_section = r.part_sections()
     # Loops per unordered pair, with the owning part's direction.
     pair_loops: dict[tuple[int, int], list[tuple[int, np.ndarray]]] = defaultdict(list)
     for part, loop, nb in loops:
@@ -1231,6 +1354,7 @@ def build_part_graph(
     # smallest loop to it (its neck; ties: lowest median SDF of the spine faces on the loop).
     med_face = sdf
     attach_loop: dict[int, tuple[int, np.ndarray]] = {}
+    spine_cands: dict[int, list] = {}
     for i in range(n):
         if kinds[i] != SPINE:
             continue
@@ -1243,12 +1367,42 @@ def build_part_graph(
                 cands.append((j, len(lv), _loop_area(vertices, lv), tie, owner, lv))
         if not cands:
             raise RuntimeError(f"spine part {i} has no neighbour")
+        spine_cands[i] = cands
+
+    def attach(i, cands):
         j, k = attachment_neighbour([c[:4] for c in cands])
         _, _, _, _, owner, lv = cands[k]
         parent_old[i] = j
         attach_loop[i] = (owner, lv)
-    spines = [i for i in range(n) if kinds[i] == SPINE]
-    order += sorted(spines, key=lambda i: order.index(parent_old[i]))
+
+    # A spine attaches to a soma/dendrite neighbour when it has one.  Only annotated
+    # spines (D-21) can touch spines alone: they attach to an already attached spine.
+    first, later = [], []
+    for i, cands in spine_cands.items():
+        own = [c for c in cands if kinds[c[0]] != SPINE]
+        if own:
+            attach(i, own)
+            first.append(i)
+        else:
+            later.append(i)
+    order += sorted(first, key=lambda i: order.index(parent_old[i]))
+    # D-21: a soma/dendrite piece that touches only spines (a section's stray piece on
+    # a spine) attaches to the attached neighbour it shares the most boundary with.
+    stray = [i for i in range(n) if kinds[i] != SPINE and i not in parent_old]
+    later += stray
+    while later:
+        placed = set(order)
+        ready = [i for i in later if any(j in placed for j in adj[i])]
+        if not ready:
+            raise RuntimeError(f"parts {later} touch no part attached to the soma")
+        for i in ready:
+            if i in spine_cands:
+                attach(i, [c for c in spine_cands[i] if c[0] in placed])
+            else:
+                shared = {j: sum(len(lv) for _, lv in pair_loops[(min(i, j), max(i, j))]) for j in adj[i] if j in placed}
+                parent_old[i] = max(sorted(shared), key=lambda j: shared[j])
+        order += sorted(ready, key=lambda i: order.index(parent_old[i]))
+        later = [i for i in later if i not in ready]
     if len(order) != n:
         raise RuntimeError("attachment tree does not reach every part")
     new_id = np.empty(n, dtype=np.int64)
@@ -1297,4 +1451,5 @@ def build_part_graph(
     counts = np.bincount(new_labels, minlength=n)
     med = _medians(new_labels, sdf, n)
     return PartGraph(new_labels, new_kinds, parent, specs_att + specs_con, med, counts,
-                     float(r.spine_threshold), report, small_spine_faces=r.small_spine_faces.copy())
+                     float(r.spine_threshold), report, small_spine_faces=r.small_spine_faces.copy(),
+                     sections=[int(part_section[o]) for o in order])

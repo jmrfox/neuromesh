@@ -24,6 +24,7 @@ and mapbox-earcut, all installed from wheels.
 uv run neuromesh-partition --input cell.obj --output-dir out/            # plane cuts (default)
 uv run neuromesh-partition --input cell.obj --output-dir out/ --cut-mode edge
 uv run neuromesh-partition --input raw.obj --output-dir out/ --repair    # open / non-manifold input
+uv run neuromesh-partition --input cell.obj --output-dir out/ --points synapses.csv   # labelled points decide the parts
 ```
 
 The flags keep the C++ names and defaults (`--rays`, `--cone-angle`, `--no-postprocess`, `--clusters`, `--lambda`,
@@ -49,9 +50,10 @@ result.save("out/")
 | File | Contents |
 |---|---|
 | `parts/part_NNN_<label>.obj` | one closed, watertight mesh per part; part 0 is the soma |
-| `parts.json` | per part: id, label, file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
+| `parts.json` | per part: id, label, `section` (with `--points`: the annotated section such as `"spine TS28"`, else null), file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
 | `junctions.json` | one record per cut (below) |
 | `segment.seg` | part id per input face (C++ `.seg` sidecar format); see below for faces a plane cut splits |
+| `points.json` | with `--points` only: one record per point (see [Point guidance](#point-guidance-d-21)) |
 | `partition_log.txt` | parameters, counts, merges by rule, handle cases, spine merges (`spine_merges`: chunks joined, spines under the size threshold), fallbacks, timings, check results, mixed-part warnings |
 
 **Split faces in `segment.seg`.** A plane cut splits the input triangles it crosses, so one input face can lie in
@@ -175,6 +177,53 @@ part whose closed volume is not positive, i.e. a flat or concave patch rather th
 compartment (R3 needs a positive volume), so it joins its only neighbour, the soma included, and the log lists
 it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
 
+### Point guidance (D-21)
+
+`--points FILE.csv` takes labelled points, such as synapse active zones, and makes the parts follow them. Each
+point names its section in `object_name`: `soma`, `Dendrite N` or `TS N` (a thorny spine), with annotator notes
+such as `(V)` or `- maybe` ignored. The coordinates are `x_px`, `y_px` and `z_slice`, in the mesh's pixel units:
+mesh z = slice × `--points-z-scale` (default 13.917, the slice spacing over the 5.03 nm pixel size).
+
+1. **Snap.** Each point's nearest spot on the surface is found exactly. A point farther than
+   `--points-max-distance` (default 50 pixels, about 250 nm) is an outlier and ignored. The face under each other
+   point is a *seed* of its section.
+2. **Spread the labels (random walker).** Every face gets the section whose seeds a random walk from it would
+   most likely reach first (Grady 2006; equivalently harmonic label propagation, Zhu, Ghahramani & Lafferty 2003).
+   Steps across concave creases (`--points-beta`, default 10) and across jumps in thickness (log SDF,
+   `--points-gamma`, default 2) are hard to take, so the borders settle on necks and narrowings. It is one sparse
+   linear solve, a few seconds on a 330,000-face cell. Seeds are fixed, so every point keeps its section.
+   Spines that hold no point come from the shape-based partition and get their own labels, so a neighbouring
+   section does not swallow them.
+3. **One piece per section where possible.** A point that leaves its section in two pieces but lies within
+   `--points-tie-distance` (default half a slice, about 7 pixels) of the section's main piece seeds that piece
+   instead: it sits between two surfaces and its z is only known to half a slice. A point farther from its main
+   piece keeps its own piece, so the section gets several parts, all named after it.
+4. **Locked through the cleanup.** The usual boundary regularization runs, but seed faces never change part, two
+   different sections are never merged, an annotated part takes its section's kind (soma, dendrite or spine), and
+   **two annotated spines may touch** (a contact or attachment between them, with the usual shared cap; a spine
+   that touches only spines attaches to one). A plane cut that would move a point's spot to the other part is
+   rejected and that junction keeps its edge cut.
+5. **Check.** `points_agree` fails if a point within the distance limit does not lie on a part of its own section
+   (its nearest spot, or within the tie distance of it). Some points can't be honoured, and are *unresolved*
+   instead: a warning with the reason, not a failure.
+   - Its nearest mesh triangle already holds a point of another section. The mesh's triangles (median edge about
+     38 pixels on `cell_wrapped_simplified_1cc.obj`) are larger than the spacing of some points, and a triangle
+     belongs to one part. The section with more points keeps the triangle.
+   - It would make a piece of its section under `--min-faces` faces apart from the rest: too small to be a part.
+
+`points.json` lists every point: its CSV row, section, distance to the surface (also in nm), whether it was used,
+the part it lies on and that part's section, whether it agrees, and why it is unresolved. The log adds counts,
+outliers by section, the points re-seeded under the tie rule, sections with several parts, and every
+unresolved point. `--points-cv K` also reports how well each fold of hidden points is predicted from the others
+(K-fold cross-validation).
+
+On `cell_wrapped_simplified_1cc.obj` with `Cell_All_AZ_synapse_points.csv` (1,140 points, 84 sections), 18 points
+are outliers (all of TS 5, which the mesh seems to lack, two of TS 13 and one of TS 18). 1,096 of the other 1,122 lie on
+their own section's part, all checks pass, and the 26 unresolved points are almost all in four pairs of sections
+whose points overlap on one structure: TS 13 and TS 52, TS 24 and TS 68, TS 20 and TS 69, TS 14 and TS 30 (and
+TS 48 and TS 71 share a structure too). These look like one thorny excrescence annotated twice; see
+`point_unresolved` in the log.
+
 ## How it works
 
 1. **Input checks (R1).** The mesh must be closed, edge-manifold, consistently wound and one edge-connected piece.
@@ -213,7 +262,9 @@ it under `handle_cases` as `dent_merged`. `--keep-dents` turns this off.
      about 1e-16.
    - R7: the attachments form a tree rooted at the soma, and each one's first part is the one nearer the soma.
    - D-15 (`spines_separate`): no junction joins two spine parts (`check_output_dir` reads the labels from
-     `parts.json`).
+     `parts.json`), unless both carry an annotated section (D-21).
+   - D-21 (`points_agree`, with `--points`): every point within the distance limit lies on its section's part,
+     except the unresolved ones (warnings).
    - D-16 (`no_tunnel_moved`): small-spine (and D-20 field-of-view cap) merges added no tunnel to a soma or dendrite part. This one runs on the
      result only: saved files don't record merges.
 
