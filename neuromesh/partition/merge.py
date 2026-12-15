@@ -404,6 +404,7 @@ class _Regularizer:
         self.section_kinds = list(section_kinds or [])
         self.fold_unmarked = bool(fold_unmarked_spines)
         self.unmarked_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces of folded point-less spines
+        self.kept_unmarked = np.zeros(len(self.labels), dtype=bool)  # point-less spines kept (no parent to fold into)
 
     # -- helpers ----------------------------------------------------------------
 
@@ -994,14 +995,24 @@ class _Regularizer:
 
     def merge_unmarked_spines(self, loops, kinds) -> bool:
         """Opt-in (``fold_unmarked_spines``, point guidance only): a spine with no used
-        point on it joins the soma or dendrite it attaches to (``attachment_neighbour``),
-        as D-16 does with small spines.  Unlike D-16, a spine carrying a tunnel is folded
-        too (the person asked for it); the tunnel is recorded as an
-        ``unmarked_spine_folded_with_tunnel`` case, and its faces are marked in
-        ``unmarked_spine_faces`` so the tunnel check treats the moved tunnel as
-        intentional.  A spine whose parent is a spine waits: once that spine has folded
-        (or merged, see ``merge_spine_pieces``), the next pass folds this one into the
-        same soma or dendrite."""
+        point on it joins its parent (``attachment_neighbour``: the neighbour it shares
+        the most boundary with), as D-16 does with small spines.
+
+        - Parent soma or dendrite: the spine joins it.  Unlike D-16, a spine carrying a
+          tunnel is folded too (the person asked for it); the case is
+          ``unmarked_spine_folded_with_tunnel`` with the reason, and the faces are marked
+          in ``unmarked_spine_faces`` so the tunnel check treats the moved tunnel as
+          intentional.
+        - Parent a marked spine: the spine joins it (touching spine pieces are one
+          spine), and that spine keeps its section.
+        - The parent is chosen among the neighbours it can join (soma, dendrite, marked
+          spine), as ``build_part_graph`` attaches spines.  A spine touching only
+          point-less spines waits a pass, until one of them has folded.  If a whole pass
+          folds nothing, the waiting spines only lean on each other: each such pair is
+          merged into one spine, which is kept (``unmarked_spine_kept``).
+
+        Kinds of the cases name the outcome; ``_face`` (one face of the folded spine)
+        lets ``build_part_graph`` name the part that holds it in the end."""
         if not (self.fold_unmarked and self.guided):
             return False
         ps = self.part_sections()
@@ -1011,31 +1022,62 @@ class _Regularizer:
                 per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
         did = False
         touched: set[int] = set()
+        waiting: list[tuple[int, int]] = []
         for part, ls in sorted(per_part.items()):
-            target = attachment_neighbour([(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls])[0]
-            if kinds[target] == SPINE or part in touched or target in touched or not self.may_merge(part, target, ps):
-                continue  # parent is a spine: fold after it (next pass)
             sel = self.labels == part
-            reason = None
-            if len(ls) > 1:
-                reason = f"{len(ls)} boundary loops (tunnel or contact)"
-            elif self.forced_spine[sel].mean() > 0.5:
-                reason = "handle spine"
-            else:
-                g = patch_genus(self.faces[sel])
-                if g > 0:
-                    reason = f"its surface has genus {g}"
+            if self.kept_unmarked[sel].mean() > 0.5:
+                continue  # merged with its point-less neighbour and kept on an earlier pass
+            cands = [(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls]
+            # as build_part_graph: the parent is chosen among neighbours it can join (soma,
+            # dendrite, marked spine); one with point-less spine neighbours only waits
+            own = [c for c in cands if kinds[c[0]] != SPINE or self.annotated(c[0], ps)]
+            target = attachment_neighbour(own or cands)[0]
+            if part in touched or target in touched:
+                continue
+            if not own:
+                waiting.append((part, target))
+                continue
+            into_spine = kinds[target] == SPINE
             extra = {"faces": int(sel.sum()), "_face": int(np.flatnonzero(sel)[0])}
+            # loops to point-less spines do not count: those spines follow this one
+            reason = None if into_spine else self._tunnel_reason(
+                sel, [l for l in ls if kinds[l[0]] != SPINE or self.annotated(l[0], ps)])
             if reason is not None:
                 extra["reason"] = reason
-            self._case("unmarked_spine_folded_with_tunnel" if reason else "unmarked_spine_folded",
-                       part, target, **extra)
-            self.unmarked_spine_faces[sel] = True
-            self.forced_spine[sel] = False  # its faces now belong to the soma/dendrite
+            kind = ("unmarked_spine_folded_into_spine" if into_spine else
+                    "unmarked_spine_folded_with_tunnel" if reason else "unmarked_spine_folded")
+            self._case(kind, part, target, **extra)
+            if not into_spine:
+                self.unmarked_spine_faces[sel] = True
+                self.forced_spine[sel] = False  # its faces now belong to the soma/dendrite
             self.merge(part, target, "unmarked_spine")
             touched.update((part, target))
             did = True
+        if did or not waiting:
+            return did
+        # Nothing folded this pass: the waiting spines lean only on each other.
+        sizes = self.sizes()
+        for part, target in waiting:
+            if part in touched or target in touched:
+                continue
+            small, big = (part, target) if sizes[part] <= sizes[target] else (target, part)
+            self._case("unmarked_spine_kept", small, big, reason="its parent is a spine with no point, "
+                       "and that spine has no soma, dendrite or marked-spine parent either",
+                       faces=int(sizes[small] + sizes[big]), _face=int(np.flatnonzero(self.labels == big)[0]))
+            self.merge(small, big, "unmarked_spine_kept")
+            self.kept_unmarked[self.labels == big] = True
+            touched.update((part, target))
+            did = True
         return did
+
+    def _tunnel_reason(self, sel, ls) -> str | None:
+        """Why a spine (faces ``sel``, loops ``ls``) carries a tunnel, or None (see D-9)."""
+        if len(ls) > 1:
+            return f"{len(ls)} boundary loops (tunnel or contact)"
+        if self.forced_spine[sel].mean() > 0.5:
+            return "handle spine"
+        g = patch_genus(self.faces[sel])
+        return f"its surface has genus {g}" if g > 0 else None
 
     def fix_dents(self, loops) -> bool:
         """A leaf part (one boundary loop) whose closed volume is not positive is a

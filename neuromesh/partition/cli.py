@@ -16,7 +16,7 @@ import numpy as np
 from . import merge as M
 from . import points as PT
 from .io import InputMeshError, load_mesh, read_sdf, read_seg, write_sdf
-from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, partition_mesh
+from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, fold_text, partition_mesh
 from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS
 from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA
 
@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                                               sorted(conf.items(), key=lambda kv: -kv[1])}
         log(f"points: {args.points_cv}-fold held-out accuracy {acc:.3f}")
     if args.fold_unmarked_spines:
-        log(f"fold-unmarked-spines: {result.log.get('fold-unmarked-spines:', '0 spines folded')}")
+        log(f"fold-unmarked-spines: {fold_text(result.log['fold_unmarked_spines'])}")
         for t in result.tunnels_folded:
             log(f"note: {t}")
     out = result.save(args.output_dir)

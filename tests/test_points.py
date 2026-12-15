@@ -218,7 +218,8 @@ def test_fold_unmarked_spines(synthetic, synthetic_sdf, tmp_path):
     assert len(on.parts) == len(off.parts) - 2
     assert on.checks.ok, on.checks.failures
     assert on.tunnels_folded == []
-    assert on.log["fold-unmarked-spines:"].startswith("2 spines folded (into soma 0, dendrite 2)")
+    assert on.log["fold_unmarked_spines"] == dict(folded=2, into_soma=0, into_dendrite=2, into_spine=0, kept=0,
+                                                  with_tunnel=0)
     folds = [c for c in on.log["spine_merges"] if c["kind"] == "unmarked_spine_folded"]
     assert len(folds) == 2 and all(on.parts[c["part"]].label == "dendrite" for c in folds)
     assert set(on.face_parts.tolist()) == set(range(len(on.parts)))
@@ -239,3 +240,97 @@ def test_fold_unmarked_spines_needs_points(synthetic, synthetic_sdf, tmp_path):
     synthetic.mesh.export(path)
     assert main(["--input", str(path), "--output-dir", str(tmp_path / "o"), "--fold-unmarked-spines",
                  "--quiet"]) == 2
+
+
+# -- fold_unmarked_spines on hand-made parts: spine 1 of the synthetic neuron cut into neck and head
+
+
+def _neck_head_regularizer(neuron, seed_neck: bool):
+    """A guided regularizer on: soma 0, +x dendrite 1, -x dendrite 2, spine 1's neck 3 and head 4.
+    Soma faces are seeded (section 0, soma); with ``seed_neck`` the neck is a marked spine (section 1)."""
+    from neuromesh.partition import merge as M
+    from neuromesh.partition.topology import twin_halfedges
+
+    m = neuron.mesh
+    V, F = np.asarray(m.vertices), np.asarray(m.faces)
+    c = V[F].mean(1)
+    s = neuron.spines[0]
+    t = (c - s.base) @ s.axis
+    radial = np.linalg.norm((c - s.base) - np.outer(t, s.axis), axis=1)
+    on_spine = (t > -0.05) & (radial < s.head_radius * 1.6)
+    labels = np.where(c[:, 0] > neuron.soma_radius + 0.5, 1, np.where(c[:, 0] < -neuron.soma_radius - 0.5, 2, 0))
+    labels[on_spine & (t < s.neck_length * 0.7)] = 3
+    labels[on_spine & (t >= s.neck_length * 0.7)] = 4
+    seed = np.full(len(F), -1)
+    seed[labels == 0] = 0
+    if seed_neck:
+        seed[labels == 3] = 1
+    areas = 0.5 * np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
+    r = M._Regularizer(F, twin_halfedges(F, len(V)), labels, 0, 1, M.RegularizeReport(), sdf=np.ones(len(F)),
+                       face_areas=areas, rule=M.KindRule(), vertices=V, seed_section=seed,
+                       section_kinds=["soma", "spine"], fold_unmarked_spines=True)
+    kinds = ["soma", "dendrite", "dendrite", "spine", "spine"]
+    return r, kinds, labels
+
+
+def test_fold_unmarked_chain(synthetic):
+    """A point-less head on a point-less neck on a dendrite: the neck folds first, the head
+    waits a pass and then follows it, so both end up in the dendrite."""
+    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=False)
+    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
+    assert (r.labels[labels == 3] == 1).all() and (r.labels[labels == 4] == 4).all()  # the head waited
+    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
+    assert (r.labels[labels == 4] == 1).all()
+    assert [c["kind"] for c in r.report.cases] == ["unmarked_spine_folded"] * 2
+    assert r.unmarked_spine_faces[(labels == 3) | (labels == 4)].all()
+
+
+def test_fold_unmarked_into_marked_spine(synthetic):
+    """A point-less head on a marked neck joins that spine, which keeps its section."""
+    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=True)
+    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
+    assert (r.labels[labels == 4] == 3).all()
+    assert r.part_sections()[3] == 1
+    assert [c["kind"] for c in r.report.cases] == ["unmarked_spine_folded_into_spine"]
+    assert not r.unmarked_spine_faces.any()  # nothing moved into a soma or dendrite
+    assert not r.merge_unmarked_spines(r.loops_by_part(), kinds)  # the marked spine itself stays
+
+
+def test_fold_unmarked_kept_when_only_spines_to_lean_on(synthetic):
+    """Point-less spines with nothing to join (every neighbour a point-less spine; here every
+    part is called one) are merged pairwise and kept, with the reason, and not folded later."""
+    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=False)
+    r.seed_section[:] = -1
+    r.locked[:] = False
+    kinds = ["spine"] * 5
+    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
+    kept = [c for c in r.report.cases if c["kind"] == "unmarked_spine_kept"]
+    assert kept and all("no soma, dendrite or marked-spine parent" in c["reason"] for c in kept)
+    assert not any(c["kind"].startswith("unmarked_spine_folded") for c in r.report.cases)
+    assert not r.unmarked_spine_faces.any()
+    n = len(np.unique(r.labels))
+    assert n < 5 and r.kept_unmarked.any()
+
+
+def test_fold_unmarked_spine_with_tunnel():
+    """A point-less handle spine (two necks: a tunnel) is folded anyway: the tunnel is
+    reported as intentional for its dendrite, and no_tunnel_moved stays True."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition.sdf import compute_sdf
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
+    rows = [r for r in _rows(syn) if not r[0].startswith("TS 2 ")]
+    names = [n for n, _ in rows]
+    pts = PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
+    r = partition_mesh(syn.mesh, cut_mode="edge", sdf=compute_sdf(syn.mesh).values, points=pts,
+                       fold_unmarked_spines=True, **SMALL)
+    assert r.checks.ok, r.checks.failures
+    assert r.checks.no_tunnel_moved
+    assert [p.section for p in r.parts if p.label == "spine"] == ["spine TS1"]
+    case = next(c for c in r.log["spine_merges"] if c["kind"] == "unmarked_spine_folded_with_tunnel")
+    parent = r.parts[case["part"]]
+    assert parent.label == "dendrite"
+    assert r.tunnels_folded and f"part {parent.id} (dendrite)" in r.tunnels_folded[0]
+    assert r.tunnels_folded[0] in r.checks.warnings
+    assert r.log["fold_unmarked_spines"]["with_tunnel"] == 1

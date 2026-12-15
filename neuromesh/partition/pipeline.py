@@ -224,6 +224,9 @@ class PartitionResult:
                 continue  # added after v1 logs; off = the log as before
             lines.append(f"option {k} {v}")
         for k, v in self.log.items():
+            if k == "fold_unmarked_spines":
+                lines.append(f"fold-unmarked-spines: {fold_text(v)}")
+                continue
             lines.append(f"{k} {v}")
         modes = [j.mode for j in self.junctions]
         lines.append(f"junctions {len(self.junctions)} plane {modes.count('plane')} edge {modes.count('edge')}")
@@ -485,9 +488,14 @@ def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, po
     if opts.fold_unmarked_spines:
         folds = [c for c in reg.cases if c["kind"].startswith("unmarked_spine_folded")]
         into = _count(tree.kinds[c["part"]] for c in folds)  # final kind of the receiving part
-        log["fold-unmarked-spines:"] = (
-            f"{len(folds)} spines folded (into soma {into.get(M.SOMA, 0)}, dendrite {into.get(M.DENDRITE, 0)}); "
-            f"{sum(c['kind'].endswith('with_tunnel') for c in folds)} carried a tunnel")
+        log["fold_unmarked_spines"] = {
+            "folded": len(folds),
+            "into_soma": into.get(M.SOMA, 0),
+            "into_dendrite": into.get(M.DENDRITE, 0),
+            "into_spine": into.get(M.SPINE, 0),
+            "kept": sum(c["kind"] == "unmarked_spine_kept" for c in reg.cases),
+            "with_tunnel": sum(c["kind"].endswith("with_tunnel") for c in folds),
+        }
     sec_parts: dict[str, list[int]] = {}
     for i, s in enumerate(tree.sections):
         if s >= 0:
@@ -586,6 +594,8 @@ def _tunnels_folded(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
     if mask is None or not mask.any():
         return out
     for p in np.unique(tree.labels[mask]).tolist():
+        if tree.kinds[p] == M.SPINE:
+            continue  # tunnels belong in spines
         sel = tree.labels == p
         g_all = M.patch_genus(faces[sel])
         g_own = M.patch_genus(faces[sel & ~mask])
@@ -593,6 +603,12 @@ def _tunnels_folded(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
             out.append(f"fold-unmarked-spines part {p} ({tree.kinds[p]}): folded spines added "
                        f"{g_all - g_own} tunnel(s) (intentional)")
     return out
+
+
+def fold_text(f: dict) -> str:
+    """The log's ``fold-unmarked-spines:`` line from ``log["fold_unmarked_spines"]``."""
+    return (f"{f['folded']} spines folded (into soma {f['into_soma']}, dendrite {f['into_dendrite']}, "
+            f"spine {f['into_spine']}), {f['kept']} kept; {f['with_tunnel']} carried a tunnel")
 
 
 _NO_FOLD = {"count": 0, "faces": 0, "with_tunnel": 0}
