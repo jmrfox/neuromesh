@@ -57,6 +57,7 @@ PAGE = r"""<!doctype html>
   <button class="plain" id="download"><b>Download labels (JSON)</b></button>
   <label class="plain" style="padding:5px 8px;border:1px solid #d1d9e0;border-radius:6px;background:#fff;cursor:pointer">Load labels…<input type="file" id="load" accept=".json" hidden></label>
  </div>
+ <div class="sub" id="loadMsg" style="color:#cf222e"></div>
  <p class="sub">Your labels are kept in this browser, so closing the tab keeps your work. Download the JSON to hand them back.</p>
  <b>Small "dendrite" parts</b> <span class="sub">(&lt; 1% of the surface; click a row to flash the part)</span>
  <table id="suspects"><thead><tr><th>part</th><th>now</th><th>faces</th><th>area %</th><th>med SDF</th><th>parent</th></tr></thead><tbody></tbody></table>
@@ -110,17 +111,27 @@ function restyleAll(){
   const col = idx.map(colorOf);
   const upd = {color: col, visible: idx.map(visibleOf), opacity: idx.map(()=>opacity), intensitymode: idx.map(()=>"cell")};
   if (sdfMode) Object.assign(upd, {intensity: idx.map(i=>FACELOG[i]), colorscale: idx.map(()=>"Viridis"),
-      cmin: idx.map(()=>SDF.cmin), cmax: idx.map(()=>SDF.cmax), showscale: idx.map(i=>i===0),
+      cmin: idx.map(()=>SDF.cmin), cmax: idx.map(()=>SDF.cmax), showscale: idx.map(i=>i===barPart()),
       colorbar: idx.map(()=>({title:{text:"log10 SDF"}, len:0.6, x:0.98}))});
   else Object.assign(upd, {intensity: idx.map(flatIntensity), colorscale: col.map(solidScale),
       cmin: idx.map(()=>0), cmax: idx.map(()=>1), showscale: idx.map(()=>false)});
   Plotly.restyle(plotDiv, upd, idx);
+  barOn = sdfMode ? barPart() : -1;
   renderSide(); renderCharts();
+}
+// the thickness colour bar sits on the first visible part, so hiding the soma does not hide it
+let barOn = -1;
+function barPart(){ for (let i=0; i<N; i++) if (visibleOf(i)) return i; return -1; }
+function moveBar(){
+  if (!sdfMode) return;
+  const b = barPart(); if (b===barOn) return;
+  const ids = [barOn, b].filter(i=>i>=0);
+  Plotly.restyle(plotDiv, {showscale: ids.map(i=>i===b)}, ids); barOn = b;
 }
 function paint(i, c){ return {color:[c], colorscale:[sdfMode ? "Viridis" : solidScale(c)]}; }
 function restyleOne(i){
   Plotly.restyle(plotDiv, {...paint(i, colorOf(i)), visible:[visibleOf(i)]}, [i]);
-  renderSide(); renderCharts();
+  moveBar(); renderSide(); renderCharts();
 }
 
 const histDiv=document.getElementById("hist"), scatDiv=document.getElementById("scatter");
@@ -167,7 +178,7 @@ function setLabel(i, lab){
   if (labels[i]===lab) return;
   history.push([i, labels[i]]); labels[i]=lab; save(); restyleOne(i);
 }
-function tag(l){ return `<span class="tag" style="background:${COLORS[l]}">${l}</span>`; }
+function tag(l){ return `<span class="tag" style="background:${COLORS[l]||"#888"}">${esc(l)}</span>`; }
 function parentText(m){ return m.parent===null||m.parent===undefined ? "none (root)" : m.parent+" ("+labels[m.parent]+")"; }
 function renderSide(){
   const c={soma:0,dendrite:0,spine:0,unsure:0}; labels.forEach(l=>c[l]++);
@@ -236,21 +247,30 @@ const layerNotes = [];
     Plotly.restyle(plotDiv, {visible:false}, [si]);
     document.getElementById("sectionLabels").onchange = e => Plotly.restyle(plotDiv, {visible: e.target.checked}, [si]);
   }
+  if (CFG.pointsUnplaced && !CFG.points) layerNotes.push(`This run's points.json was written before point positions were saved, so its ${CFG.pointsUnplaced} points cannot be drawn: rerun the partition to see them.`);
   if (CFG.points) layerNotes.push(`${CFG.points} annotated points: green on their own section, red on another, amber unresolved, grey not used. Click a legend entry to hide a group.`);
 }
 document.getElementById("layers").textContent = layerNotes.join(" ");
 
 document.getElementById("download").onclick=()=>{
-  const out={mesh:CFG.title, source_parts_json:CFG.source, created:new Date().toISOString(),
+  const out={mesh:CFG.title, run:CFG.run, source_parts_json:CFG.source, created:new Date().toISOString(),
     counts:LABELS.reduce((o,l)=>(o[l]=labels.filter(x=>x===l).length,o),{}),
     parts:META.map(m=>({id:m.id, original:m.orig, label:labels[m.id], changed:labels[m.id]!==m.orig, section:m.section||null,
       faces:m.faces, area_pct:m.areaPct, mean_sdf:m.sdf, parent:m.parent}))};
   const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,1)],{type:"application/json"}));
   a.download="part_labels.json"; a.click();
 };
-document.getElementById("load").onchange=e=>{ const f=e.target.files[0]; if(!f) return; f.text().then(t=>{
-  const d=JSON.parse(t); const byId=new Map(d.parts.map(p=>[p.id,p.label]));
-  labels=META.map(m=>byId.get(m.id)||m.orig); history=[]; save(); restyleAll(); }); };
+document.getElementById("load").onchange=e=>{ const f=e.target.files[0]; if(!f) return; e.target.value="";
+  const msg=document.getElementById("loadMsg"); msg.textContent="";
+  f.text().then(t=>{
+    let d; try { d=JSON.parse(t); } catch(err) { msg.textContent="That file is not a labels file (it is not JSON)."; return; }
+    if (!d || !Array.isArray(d.parts)) { msg.textContent="That file is not a labels file (it has no list of parts)."; return; }
+    if (d.run !== CFG.run && !confirm("These labels were made on a different run of the partition (its parts may not be the same ones). Load them anyway?")) return;
+    const byId=new Map(), bad=[];
+    d.parts.forEach(p=>{ if (p && LABELS.includes(p.label)) byId.set(p.id, p.label); else bad.push(p && p.id); });
+    labels=META.map(m=>byId.get(m.id)||m.orig); history=[]; save(); restyleAll();
+    if (bad.length) msg.textContent=`Skipped ${bad.length} part(s) with an unknown label; they keep the program's label.`;
+  }); };
 restyleAll();
 // the scatter chart exists (and has .on) only once renderCharts has drawn it
 scatDiv.on("plotly_click", ev=>{ const p=ev.points&&ev.points[0]; if(p) flash(p.customdata); });

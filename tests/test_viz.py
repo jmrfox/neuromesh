@@ -121,3 +121,59 @@ def test_cli(synthetic_partition, tmp_path, capsys):
     assert (tmp_path / "cli.html").stat().st_size > 1_000_000  # plotly.js is inlined
     assert viz.main([str(tmp_path / "nowhere")]) == 2
     assert "no parts.json" in capsys.readouterr().err
+
+
+def test_script_blocks_cannot_be_broken(synthetic_partition, tmp_path):
+    """Text from the data (title, section names) is escaped inside the page's script."""
+    _, out = synthetic_partition
+    plain = viz.build_viewer(out, tmp_path / "p.html", title="plain").read_text(encoding="utf-8")
+    run = tmp_path / "evil"
+    (run / "parts").mkdir(parents=True)
+    pj = json.loads((out / "parts.json").read_text())
+    pj["parts"][0]["section"] = "spine </script><img src=x onerror=alert(1)>"
+    for p in pj["parts"]:
+        (run / p["file"]).write_bytes((out / p["file"]).read_bytes())
+    (run / "parts.json").write_text(json.dumps(pj))
+    title = "a</script><script>alert(2)//__META__"
+    html = viz.build_viewer(run, tmp_path / "e.html", title=title).read_text(encoding="utf-8")
+    assert html.count("</script>") == plain.count("</script>")
+    assert "</script><script>alert(2)" not in html and "</script><img" not in html
+    assert _config(html)["title"] == title  # the data itself is unchanged, and __META__ in it is not filled in
+    assert _meta(html)[0]["section"].startswith("spine </script>")
+
+
+def test_label_key_follows_the_run(synthetic, synthetic_sdf, tmp_path):
+    """Two different runs in folders of the same name keep their saved labels apart; the same run keeps its key."""
+    keys = []
+    for mode in ("plane", "edge"):
+        out = partition_mesh(synthetic.mesh, cut_mode=mode, sdf=synthetic_sdf).save(tmp_path / mode / "out")
+        keys.append(_config(viz.build_viewer(out).read_text(encoding="utf-8"))["key"])
+    assert keys[0] != keys[1]
+    again = _config(viz.build_viewer(tmp_path / "plane" / "out", tmp_path / "x.html").read_text(encoding="utf-8"))
+    assert again["key"] == keys[0] and again["run"] in keys[0]
+
+
+def test_face_sdf_matches_part_files(synthetic_partition, synthetic, synthetic_sdf):
+    """The saved thickness lines up with the triangles of the part files the viewer reads."""
+    from scipy.spatial import cKDTree
+
+    _, out = synthetic_partition
+    surface = np.load(out / "face_sdf.npz")["surface"]
+    tree = cKDTree(synthetic.mesh.triangles_center)
+    start = checked = 0
+    for p in json.loads((out / "parts.json").read_text())["parts"]:
+        m = trimesh.load(out / p["file"], process=False)
+        n = p["faces"]
+        d, k = tree.query(m.triangles_center[:n])
+        uncut = d < 1e-9  # triangles not split by a plane cut sit exactly on an input triangle
+        assert np.allclose(surface[start: start + n][uncut], synthetic_sdf[k[uncut]], atol=1e-6)
+        checked += int(uncut.sum())
+        start += n
+    assert start == len(surface) and checked > 0.9 * len(surface)
+
+
+def test_old_points_json_without_positions(tmp_path):
+    run, _ = _torus_run(tmp_path)
+    (run / "points.json").write_text(json.dumps({"points": [{"row": 2, "section": "soma", "used": True}]}))
+    cfg = _config(viz.build_viewer(run).read_text(encoding="utf-8"))
+    assert cfg["points"] == 0 and cfg["pointsUnplaced"] == 1

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -257,9 +258,11 @@ def build_viewer(results_dir: str | Path, out_html: str | Path | None = None, *,
             parent[b] = a
             children.setdefault(a, []).append(b)
 
-    point_recs = []
+    point_recs, points_unplaced = [], 0
     if points and (run / "points.json").exists():
-        point_recs = [r for r in json.loads((run / "points.json").read_text())["points"] if r.get("position")]
+        all_recs = json.loads((run / "points.json").read_text())["points"]
+        point_recs = [r for r in all_recs if r.get("position")]
+        points_unplaced = len(all_recs) - len(point_recs)  # runs from before positions were saved
     on_part: dict[int, dict[str, int]] = {}
     for r in point_recs:
         if r.get("used", True) and r.get("part") is not None:
@@ -388,16 +391,33 @@ def build_viewer(results_dir: str | Path, out_html: str | Path | None = None, *,
         legend=dict(x=0.01, y=0.99, bgcolor="rgba(255,255,255,0.7)"), margin=dict(l=0, r=0, t=0, b=0),
         uirevision="keep")
 
-    config = {"title": title, "key": f"{title}-{len(parts)}", "nMesh": n_mesh, "colors": LABEL_COLORS,
-              "sdf": sdf_info, "holes": n_holes, "points": len(point_recs), "source": str((run / "parts.json").as_posix())}
-    page = (PAGE.replace("__PLOTLYJS__", offline.get_plotlyjs())
-                .replace("__FIG__", fig.to_json())
-                .replace("__META__", json.dumps(meta))
-                .replace("__CONFIG__", json.dumps(config))
-                .replace("__TITLE__", _html_escape(title)))
+    run_id = run_hash(parts)
+    config = {"title": title, "key": f"{title}-{run_id}", "run": run_id, "nMesh": n_mesh, "colors": LABEL_COLORS,
+              "sdf": sdf_info, "holes": n_holes, "points": len(point_recs), "pointsUnplaced": points_unplaced,
+              "source": str((run / "parts.json").as_posix())}
+    fill = {"PLOTLYJS": offline.get_plotlyjs(), "FIG": _script_safe(fig.to_json()),
+            "META": _script_json(meta), "CONFIG": _script_json(config), "TITLE": _html_escape(title)}
+    # one pass, so a placeholder word inside the inserted data is never replaced in turn
+    page = re.sub(r"__(PLOTLYJS|FIG|META|CONFIG|TITLE)__", lambda m: fill[m.group(1)], PAGE)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
     return out
+
+
+def run_hash(parts: list[dict]) -> str:
+    """Short fingerprint of a run (each part's id, label and face count): the page stores the person's
+    labels under it, so a rerun into a folder of the same name starts clean."""
+    sig = json.dumps([[p["id"], p["label"], int(p["faces"])] for p in parts], separators=(",", ":"))
+    return hashlib.sha1(sig.encode()).hexdigest()[:12]
+
+
+def _script_safe(js: str) -> str:
+    """JSON text that cannot end the inline <script> it sits in ("<\\/" is the same string in JSON and JS)."""
+    return js.replace("</", "<\\/").replace("<!--", "<\\u0021--")
+
+
+def _script_json(x) -> str:
+    return _script_safe(json.dumps(x))
 
 
 def _html_escape(s: str) -> str:
