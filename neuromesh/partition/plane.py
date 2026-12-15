@@ -474,6 +474,7 @@ def _cut_at(state, parent, child, lv, pts, c, n, rho, part_volumes, reference_vo
 
     _check_new_boundary(F, L, near, cyc_faces, relabel, new_faces, new_labels, parent, child, loop_ids, lv,
                         band_faces)
+    _check_pins(state, near, cyc_faces, relabel, par, parent, child, c, n)
     # Snapped loop vertices are moved onto the plane, so the cap is exactly flat.
     # They move by less than SNAP mean edges; one shared with a third part is not
     # moved (it could bend that part's earlier flat cap), so the cut is rejected.
@@ -546,6 +547,41 @@ def _check_new_boundary(F, L, near, cyc_faces, relabel, new_faces, new_labels, p
             break
     if steps != len(succ):
         raise PlaneCutRejected("the new boundary splits into several loops")
+
+
+def _check_pins(state, near, cyc_faces, relabel, par, parent, child, c, n):
+    """D-21: an annotated point must stay on its section's part.  ``state.pins`` (optional)
+    holds the points' surface spots and required parts; a cut that would move the spot
+    of one to the other part is rejected (the junction then falls back to edge mode)."""
+    pins = getattr(state, "pins", None)
+    if pins is None:
+        return
+    pos, want = pins
+    mine = np.flatnonzero((want == parent) | (want == child))
+    if len(mine) == 0:
+        return
+    from .points import _closest_on_triangles
+
+    V, F, L = state.vertices, state.faces, state.labels
+    lo, hi = V[F[near]].min(axis=(0, 1)), V[F[near]].max(axis=(0, 1))
+    eps = 1e-6 * float(np.ptp(V, axis=0).max())
+    inside = np.all((pos[mine] >= lo - eps) & (pos[mine] <= hi + eps), axis=1)
+    for i in mine[inside].tolist():
+        p = pos[i]
+        q = _closest_on_triangles(np.repeat(p[None], len(near), 0), V[F[near, 0]], V[F[near, 1]], V[F[near, 2]])
+        d = np.linalg.norm(q - p, axis=1)
+        on = near[d <= d.min() + eps]
+        if d.min() > 10 * eps:
+            continue  # the spot lies on a face outside this cut's neighbourhood
+        sides = []
+        for f in on.tolist():
+            if f in cyc_faces:
+                s = float((p - c) @ n)
+                sides += [parent if (f, sd) in par else child for sd in ((1, -1) if s == 0 else (1 if s > 0 else -1,))]
+            else:
+                sides.append(relabel.get(f, L[f]))
+        if want[i] not in sides:
+            raise PlaneCutRejected("the cut would move an annotated point to the other part")
 
 
 def _parent_direction(V, loop_ids, n):
