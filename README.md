@@ -13,6 +13,7 @@ It is a pure-Python port and extension of the C++/CGAL tools in `neuromesh-cgal`
 ```sh
 uv sync                    # runtime + dev tools (pytest, manifold3d, matplotlib)
 uv sync --extra open3d     # optional: Open3D as a fallback ray caster
+uv sync --extra viz        # optional: plotly, for the viewer (neuromesh-view)
 ```
 
 Python 3.12+. Runtime dependencies are numpy, scipy, trimesh, scikit-learn, PyMaxflow, embreex (Embree ray casting)
@@ -53,7 +54,8 @@ result.save("out/")
 | `parts.json` | per part: id, label, `section` (with `--points`: the annotated section such as `"spine TS28"`, else null), file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
 | `junctions.json` | one record per cut (below) |
 | `segment.seg` | part id per input face (C++ `.seg` sidecar format); see below for faces a plane cut splits |
-| `points.json` | with `--points` only: one record per point (see [Point guidance](#point-guidance-d-21)) |
+| `points.json` | with `--points` only: one record per point, including its position in mesh units (see [Point guidance](#point-guidance-d-21)) |
+| `face_sdf.npz` | the thickness (SDF) of every surface face of every part, parts in `parts.json` order; the viewer uses it |
 | `partition_log.txt` | parameters, counts, merges by rule, handle cases, spine merges (`spine_merges`: chunks joined, spines under the size threshold), fallbacks, timings, check results, mixed-part warnings |
 
 **Split faces in `segment.seg`.** A plane cut splits the input triangles it crosses, so one input face can lie in
@@ -223,6 +225,47 @@ their own section's part, all checks pass, and the 26 unresolved points are almo
 whose points overlap on one structure: TS 13 and TS 52, TS 24 and TS 68, TS 20 and TS 69, TS 14 and TS 30 (and
 TS 48 and TS 71 share a structure too). These look like one thorny excrescence annotated twice; see
 `point_unresolved` in the log.
+
+## Viewing results
+
+`neuromesh-view` turns a results folder into one web page you can open in any browser, with no server and no
+internet connection needed (everything, including the plotting library, is inside the file). It needs the `viz`
+extra (`uv sync --extra viz`, or `pip install "neuromesh[viz]"`).
+
+```sh
+uv run neuromesh-view out/                     # writes out/viewer.html
+uv run neuromesh-view out/ -o cell.html --open # pick the file name and open it when done
+uv run neuromesh-view out/ --holes             # also find and mark holes inside the soma and dendrites
+```
+
+What the page shows and lets you do:
+
+- **The cell in 3D**, each part coloured by its label: grey soma, blue dendrites, orange spines. Drag to turn it,
+  scroll to zoom.
+- **Relabel parts.** Pick a label with the buttons or the keys 1 to 4 (the fourth, purple, is "unsure"), then click
+  parts to give them that label. Z undoes, "Reset all" goes back to the program's labels. Changed parts are drawn
+  brighter and listed under "Changed". Your labels stay in the browser if you close the tab; "Download labels"
+  saves them as a JSON file to hand back, and "Load labels" reads such a file again.
+- **Details of a part** when you hover over it: its size, thickness, the part it hangs off and the parts hanging
+  off it, its annotated section (with `--points` runs) and how many annotated points landed on it.
+- **Thickness.** "Colour by thickness (SDF)" colours every triangle by how thick the cell is there. Below the 3D view,
+  one chart shows how many triangles have each thickness, split by label, with the thresholds the program used; the
+  other plots each part's typical thickness against its size (click a dot to find the part). The table of small
+  "dendrite" parts lists the ones most likely to be mislabelled.
+- **Junctions**: the points where parts were cut apart (hidden at first; click their entry in the legend).
+- **Annotated points** (runs made with `--points`): every point, green if it landed on a part of its own section,
+  red if on another section's part, amber if it could not be honoured ("unresolved"), grey if it was too far from
+  the surface to be used. Hover over a point for its section and status. "Section names" writes each part's
+  section (such as TS28, or D3 for dendrite 3) on the cell. Leave the points out with `--no-points`.
+- **Holes** (with `--holes`): spots where a soma or dendrite part has a tunnel through it, marked by red rings named
+  T1, T2 and so on. Real tunnels only occur in spines, so each one usually means some spine tissue ended up inside
+  that part. Finding them takes a few seconds to a minute on a full cell.
+
+Folders written before `face_sdf.npz` existed still open; the page then leaves out the thickness colours and the
+thickness chart. The page for `cell_wrapped_simplified_1cc.obj` (111 parts, about 330,000 triangles) is about 14 MB.
+
+From Python: `neuromesh.viz.build_viewer(results_dir, out_html=None, *, title=None, holes=False, points=True)`;
+`neuromesh.viz.tunnel_spots(results_dir)` returns the holes on their own.
 
 ## How it works
 

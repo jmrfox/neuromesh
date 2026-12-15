@@ -21,14 +21,18 @@ dependencies = [
 [project.optional-dependencies]
 # Ray-casting fallback when embreex is unavailable on a platform.
 open3d = ["open3d>=0.19"]
+# The interactive viewer (neuromesh-view).
+viz = ["plotly>=6"]
 
 [project.scripts]
 neuromesh-partition = "neuromesh.partition.cli:main"
+neuromesh-view = "neuromesh.viz:main"
 
 [dependency-groups]
 dev = [
     "manifold3d>=3.4.0",
     "matplotlib>=3.9",
+    "plotly>=6",
     "pytest>=9.0.2",
 ]
 
