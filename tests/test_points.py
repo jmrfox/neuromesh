@@ -194,3 +194,48 @@ def test_holdout_accuracy(synthetic, synthetic_sdf):
     acc, conf = PT.holdout_accuracy(v, f, twin_halfedges(f, len(v)), synthetic_sdf, pts, folds=2, tie_distance=0.2)
     assert 0.0 <= acc <= 1.0
     assert all(a != b for a, b in conf)
+
+
+def _one_marked_spine(neuron):
+    """Points on the soma, both dendrites and spine 1 only: spines 2 and 3 hold no point."""
+    rows = [r for r in _rows(neuron) if not r[0].startswith(("TS 2 ", "TS 3 "))]
+    rows.append(("TS 2 Synapses (V)", np.array([0.0, 60.0, 0.0])))  # an outlier: ignored, spine 2 stays unmarked
+    names = [n for n, _ in rows]
+    return PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
+
+
+def test_fold_unmarked_spines(synthetic, synthetic_sdf, tmp_path):
+    pts = _one_marked_spine(synthetic)
+    kw = dict(cut_mode="plane", sdf=synthetic_sdf, points=pts, **SMALL)
+    off = partition_mesh(synthetic.mesh, **kw)
+    on = partition_mesh(synthetic.mesh, fold_unmarked_spines=True, **kw)
+    spines = lambda r: [p for p in r.parts if p.label == "spine"]
+    # without the option both point-less spines stay parts of their own
+    assert len(spines(off)) == 3
+    assert sorted(str(p.section) for p in spines(off)) == ["None", "None", "spine TS1"]
+    # with it they join their dendrite; the marked spine stays
+    assert [p.section for p in spines(on)] == ["spine TS1"]
+    assert len(on.parts) == len(off.parts) - 2
+    assert on.checks.ok, on.checks.failures
+    assert on.tunnels_folded == []
+    assert on.log["fold-unmarked-spines:"].startswith("2 spines folded (into soma 0, dendrite 2)")
+    folds = [c for c in on.log["spine_merges"] if c["kind"] == "unmarked_spine_folded"]
+    assert len(folds) == 2 and all(on.parts[c["part"]].label == "dendrite" for c in folds)
+    assert set(on.face_parts.tolist()) == set(range(len(on.parts)))
+    out = on.save(tmp_path / "on")
+    recs = json.loads((out / "parts.json").read_text())["parts"]
+    assert sum(r["folded_spines"]["count"] for r in recs) == 2
+    assert "fold-unmarked-spines: 2 spines folded" in (out / "partition_log.txt").read_text()
+    # off: no trace of the option in the outputs (as before it existed)
+    out = off.save(tmp_path / "off")
+    assert "folded_spines" not in (out / "parts.json").read_text()
+    assert "fold_unmarked_spines" not in (out / "partition_log.txt").read_text()
+
+
+def test_fold_unmarked_spines_needs_points(synthetic, synthetic_sdf, tmp_path):
+    with pytest.raises(ValueError, match="needs points"):
+        partition_mesh(synthetic.mesh, sdf=synthetic_sdf, fold_unmarked_spines=True)
+    path = tmp_path / "in.obj"
+    synthetic.mesh.export(path)
+    assert main(["--input", str(path), "--output-dir", str(tmp_path / "o"), "--fold-unmarked-spines",
+                 "--quiet"]) == 2

@@ -69,6 +69,7 @@ class PartitionOptions:
     point_beta: float = PT.DEFAULT_BETA  # random walker: crease weight
     point_gamma: float = PT.DEFAULT_GAMMA  # random walker: thickness-jump weight
     point_pixel_nm: float = PT.DEFAULT_PIXEL_NM  # mesh unit in nm, for reporting distances only
+    fold_unmarked_spines: bool = False  # spines with no used point join their parent (opt-in; needs points)
 
     def merge_options(self) -> M.MergeOptions:
         return M.MergeOptions(
@@ -129,6 +130,8 @@ class PartitionResult:
     timings: dict = field(default_factory=dict)
     mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
     tunnels_moved: list[str] = field(default_factory=list)  # D-16 merges that put a tunnel in a soma/dendrite part
+    tunnels_folded: list[str] = field(default_factory=list)  # tunnels moved on purpose by fold_unmarked_spines
+    folded_spines: dict[int, dict] | None = None  # part id -> folded point-less spines (fold_unmarked_spines only)
     point_records: list[dict] | None = None  # D-21: one record per annotated point (points.json)
 
     def run_checks(self) -> CheckReport:
@@ -151,6 +154,7 @@ class PartitionResult:
             self.checks.no_tunnel_moved = False
             self.checks.failures += self.tunnels_moved
         self.checks.warnings = [_warning_text(w) for w in self.mixed_part_warnings]
+        self.checks.warnings += self.tunnels_folded  # intentional (the person asked for the fold): not failures
         if self.point_records is not None:
             self.checks.warnings += [
                 f"D-21 point {r['row']} ({r['object_name']}) unresolved: {r['unresolved']}"
@@ -174,6 +178,7 @@ class PartitionResult:
                 "area": float(p.area),
                 "mean_sdf": float(p.mean_sdf),
                 "section": p.section,
+                **({} if self.folded_spines is None else {"folded_spines": self.folded_spines.get(p.id, _NO_FOLD)}),
                 "file": f"parts/{p.filename}",
                 "caps": [
                     {"junction": int(j), "first_face": int(s), "face_count": int(k)}
@@ -215,6 +220,8 @@ class PartitionResult:
             f"cut_mode {o.cut_mode}",
         ]
         for k, v in sorted(asdict(o).items()):
+            if k == "fold_unmarked_spines" and not v:
+                continue  # added after v1 logs; off = the log as before
             lines.append(f"option {k} {v}")
         for k, v in self.log.items():
             lines.append(f"{k} {v}")
@@ -231,6 +238,9 @@ class PartitionResult:
         if self.checks is not None:
             lines.append(f"checks {'PASS' if self.checks.ok else 'FAIL'}: {self.checks.summary()}")
             lines += [f"  {f}" for f in self.checks.failures]
+        if self.tunnels_folded:
+            lines.append(f"tunnels_moved_by_fold_unmarked_spines {len(self.tunnels_folded)} (intentional; not failures)")
+            lines += [f"  {t}" for t in self.tunnels_folded]
         lines.append(f"mixed_part_warnings {len(self.mixed_part_warnings)} (possible mixed parts; not failures)")
         lines += [f"  {_warning_text(w)}" for w in self.mixed_part_warnings]
         lines.append("")
@@ -345,7 +355,11 @@ def partition_mesh(
         done()
         done = stage("points")
         tree, guidance = _guide(vertices, faces, twin, sdf_values, areas, tree, points, opts, log)
+    elif opts.fold_unmarked_spines:
+        raise ValueError("fold_unmarked_spines needs points (point guidance)")
     tunnels_moved = _tunnels_moved(faces, tree)
+    tunnels_folded = _tunnels_folded(faces, tree)
+    folded = _folded_spines(tree) if opts.fold_unmarked_spines else None
     done()
 
     done = stage("cut")
@@ -406,7 +420,7 @@ def partition_mesh(
         done()
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
                              log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved,
-                             point_records=point_records)
+                             point_records=point_records, tunnels_folded=tunnels_folded, folded_spines=folded)
     done = stage("checks")
     result.run_checks()
     done()
@@ -429,7 +443,8 @@ def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, po
     soma = annotated.index(PT.SOMA)
     tree = M.build_part_graph(vertices, faces, twin, g.labels, soma, sdf_values, areas,
                               rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
-                              seed_section=g.seed_section, section_kinds=[PT.section_kind(s) for s in annotated])
+                              seed_section=g.seed_section, section_kinds=[PT.section_kind(s) for s in annotated],
+                              fold_unmarked_spines=opts.fold_unmarked_spines)
     reg = tree.report
     out = np.flatnonzero(~g.used)
     nm = opts.point_pixel_nm
@@ -464,9 +479,15 @@ def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, po
     for key in ("spine_merges", "handle_cases"):
         log.pop(key, None)
     for case in reg.cases:
-        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
+        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_", "unmarked_spine_")) else "handle_cases"
         log.setdefault(key, []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    if opts.fold_unmarked_spines:
+        folds = [c for c in reg.cases if c["kind"].startswith("unmarked_spine_folded")]
+        into = _count(tree.kinds[c["part"]] for c in folds)  # final kind of the receiving part
+        log["fold-unmarked-spines:"] = (
+            f"{len(folds)} spines folded (into soma {into.get(M.SOMA, 0)}, dendrite {into.get(M.DENDRITE, 0)}); "
+            f"{sum(c['kind'].endswith('with_tunnel') for c in folds)} carried a tunnel")
     sec_parts: dict[str, list[int]] = {}
     for i, s in enumerate(tree.sections):
         if s >= 0:
@@ -543,14 +564,51 @@ def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
     out = []
     if mask is None or not mask.any():
         return out
+    folded = tree.unmarked_spine_faces
     for p in np.unique(tree.labels[mask]).tolist():
         if tree.kinds[p] == M.SPINE:
             continue
         sel = tree.labels == p
+        if folded is not None:
+            sel &= ~folded  # tunnels from folded point-less spines: see ``_tunnels_folded``
         g_all = M.patch_genus(faces[sel])
         g_own = M.patch_genus(faces[sel & ~mask])
         if g_all > g_own:
             out.append(f"D-16/D-20 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
+    return out
+
+
+def _tunnels_folded(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
+    """Tunnels that ``fold_unmarked_spines`` moved into a soma/dendrite part, on purpose:
+    the genus of each such part's surface patch with and without the folded spines' faces."""
+    mask = tree.unmarked_spine_faces
+    out = []
+    if mask is None or not mask.any():
+        return out
+    for p in np.unique(tree.labels[mask]).tolist():
+        sel = tree.labels == p
+        g_all = M.patch_genus(faces[sel])
+        g_own = M.patch_genus(faces[sel & ~mask])
+        if g_all > g_own:
+            out.append(f"fold-unmarked-spines part {p} ({tree.kinds[p]}): folded spines added "
+                       f"{g_all - g_own} tunnel(s) (intentional)")
+    return out
+
+
+_NO_FOLD = {"count": 0, "faces": 0, "with_tunnel": 0}
+
+
+def _folded_spines(tree: M.PartGraph) -> dict[int, dict]:
+    """Per receiving part: how many point-less spines were folded into it (parts.json)."""
+    out: dict[int, dict] = {}
+    for c in tree.report.cases:
+        if not c["kind"].startswith("unmarked_spine_folded"):
+            continue
+        p = c["part"]
+        rec = out.setdefault(p, dict(_NO_FOLD))
+        rec["count"] += 1
+        rec["faces"] += c["faces"]
+        rec["with_tunnel"] += c["kind"].endswith("with_tunnel")
     return out
 
 

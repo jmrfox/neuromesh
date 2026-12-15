@@ -370,7 +370,8 @@ def resolve_fov_box(vertices: np.ndarray, fov_box, margin: float) -> tuple[np.nd
 
 class _Regularizer:
     def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule,
-                 vertices=None, merge_dents=True, seed_section=None, section_kinds=None):
+                 vertices=None, merge_dents=True, seed_section=None, section_kinds=None,
+                 fold_unmarked_spines=False):
         self.faces = np.asarray(faces, dtype=np.int64)
         self.twin = twin
         self.src, self.tgt = halfedges(self.faces)
@@ -401,6 +402,8 @@ class _Regularizer:
                              else np.asarray(seed_section, dtype=np.int64))
         self.locked = self.seed_section >= 0
         self.section_kinds = list(section_kinds or [])
+        self.fold_unmarked = bool(fold_unmarked_spines)
+        self.unmarked_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces of folded point-less spines
 
     # -- helpers ----------------------------------------------------------------
 
@@ -989,6 +992,51 @@ class _Regularizer:
             did = True
         return did
 
+    def merge_unmarked_spines(self, loops, kinds) -> bool:
+        """Opt-in (``fold_unmarked_spines``, point guidance only): a spine with no used
+        point on it joins the soma or dendrite it attaches to (``attachment_neighbour``),
+        as D-16 does with small spines.  Unlike D-16, a spine carrying a tunnel is folded
+        too (the person asked for it); the tunnel is recorded as an
+        ``unmarked_spine_folded_with_tunnel`` case, and its faces are marked in
+        ``unmarked_spine_faces`` so the tunnel check treats the moved tunnel as
+        intentional.  A spine whose parent is a spine waits: once that spine has folded
+        (or merged, see ``merge_spine_pieces``), the next pass folds this one into the
+        same soma or dendrite."""
+        if not (self.fold_unmarked and self.guided):
+            return False
+        ps = self.part_sections()
+        per_part: dict[int, list] = defaultdict(list)
+        for part, loop, nb in loops:
+            if kinds[part] == SPINE and not self.annotated(part, ps):
+                per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
+        did = False
+        touched: set[int] = set()
+        for part, ls in sorted(per_part.items()):
+            target = attachment_neighbour([(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls])[0]
+            if kinds[target] == SPINE or part in touched or target in touched or not self.may_merge(part, target, ps):
+                continue  # parent is a spine: fold after it (next pass)
+            sel = self.labels == part
+            reason = None
+            if len(ls) > 1:
+                reason = f"{len(ls)} boundary loops (tunnel or contact)"
+            elif self.forced_spine[sel].mean() > 0.5:
+                reason = "handle spine"
+            else:
+                g = patch_genus(self.faces[sel])
+                if g > 0:
+                    reason = f"its surface has genus {g}"
+            extra = {"faces": int(sel.sum()), "_face": int(np.flatnonzero(sel)[0])}
+            if reason is not None:
+                extra["reason"] = reason
+            self._case("unmarked_spine_folded_with_tunnel" if reason else "unmarked_spine_folded",
+                       part, target, **extra)
+            self.unmarked_spine_faces[sel] = True
+            self.forced_spine[sel] = False  # its faces now belong to the soma/dendrite
+            self.merge(part, target, "unmarked_spine")
+            touched.update((part, target))
+            did = True
+        return did
+
     def fix_dents(self, loops) -> bool:
         """A leaf part (one boundary loop) whose closed volume is not positive is a
         flat or concave patch, not a protrusion: it cannot be a compartment, so it
@@ -1060,6 +1108,8 @@ class _Regularizer:
             if self.merge_small_spines(loops, kinds):
                 continue
             if self.merge_fov_caps(loops, kinds):
+                continue
+            if self.merge_unmarked_spines(loops, kinds):
                 continue
             return self.labels, self.soma, kinds, loops
         raise RuntimeError("could not regularize part boundaries; try a larger lambda or min_faces")
@@ -1282,6 +1332,7 @@ class PartGraph:
     report: RegularizeReport
     small_spine_faces: np.ndarray | None = None  # faces D-16 (small spines) and D-20 (FOV caps) merged into a soma/dendrite part
     sections: list[int] | None = None  # D-21: annotated section index per part (-1 none)
+    unmarked_spine_faces: np.ndarray | None = None  # faces of point-less spines folded into a soma/dendrite part
     attachment_rule: str = ("spine parent = the neighbour sharing the most boundary with it; attachment = the "
                              "smallest loop to that neighbour (tie: lowest median SDF of the spine faces on the loop)")
 
@@ -1305,6 +1356,7 @@ def build_part_graph(
     merge_dents: bool = True,
     seed_section: np.ndarray | None = None,
     section_kinds: list[str] | None = None,
+    fold_unmarked_spines: bool = False,
 ) -> PartGraph:
     """Regularize part boundaries, label parts and choose attachment/contact junctions (D-9).
 
@@ -1320,12 +1372,15 @@ def build_part_graph(
     Those faces keep their part, parts of two sections are never merged, and an
     annotated part takes its kind from ``section_kinds``.  Two annotated spines may
     touch; a spine with no soma/dendrite neighbour attaches to a spine.
+    ``fold_unmarked_spines`` (with ``seed_section`` only): every spine holding no
+    annotated face joins its parent (see ``_Regularizer.merge_unmarked_spines``).
     """
     rule = rule or KindRule()
     report = RegularizeReport()
     r = _Regularizer(np.asarray(faces), twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report,
                      sdf=sdf, face_areas=face_areas, rule=rule, vertices=vertices, merge_dents=merge_dents,
-                     seed_section=seed_section, section_kinds=section_kinds)
+                     seed_section=seed_section, section_kinds=section_kinds,
+                     fold_unmarked_spines=fold_unmarked_spines)
     lab, soma, kinds, loops = r.run()
     n = len(kinds)
     part_section = r.part_sections()
@@ -1448,8 +1503,11 @@ def build_part_graph(
         c["parts"] = sorted({int(x) for x in new_labels[fs]})
         c["location"] = [float(x) for x in vertices[c["vertices"]].mean(0)] if len(c["vertices"]) else None
         del c["vertices"]
+        if "_face" in c:  # a folded spine: the part that holds it now
+            c["part"] = int(new_labels[c.pop("_face")])
     counts = np.bincount(new_labels, minlength=n)
     med = _medians(new_labels, sdf, n)
     return PartGraph(new_labels, new_kinds, parent, specs_att + specs_con, med, counts,
                      float(r.spine_threshold), report, small_spine_faces=r.small_spine_faces.copy(),
-                     sections=[int(part_section[o]) for o in order])
+                     sections=[int(part_section[o]) for o in order],
+                     unmarked_spine_faces=r.unmarked_spine_faces.copy() if r.fold_unmarked else None)

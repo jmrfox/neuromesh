@@ -213,6 +213,15 @@ mesh z = slice × `--points-z-scale` (default 13.917, the slice spacing over the
      belongs to one part. The section with more points keeps the triangle.
    - It would make a piece of its section under `--min-faces` faces apart from the rest: too small to be a part.
 
+**Folding point-less spines (opt-in).** Some parts come out as spines although no point lies on them. They may be
+real spines nobody annotated, so they are kept by default. `--fold-unmarked-spines` instead joins every such spine
+to the soma or dendrite it grows from (the neighbour it shares the most border with), before any cut is made, so
+the caps and checks are computed on the final parts. Outlier points do not count as marking a spine. A spine that
+carries a tunnel (a handle in its surface, or a second contact) is folded too, since that is what the option asks
+for; the tunnel then sits in a soma or dendrite part, which the log records part by part as intentional (a warning,
+not a check failure). The log line `fold-unmarked-spines:` counts the folds into the soma and into dendrites, and
+each part in `parts.json` gets `folded_spines` (how many spines it received, and how many of those had a tunnel).
+
 `points.json` lists every point: its CSV row, section, distance to the surface (also in nm), whether it was used,
 the part it lies on and that part's section, whether it agrees, and why it is unresolved. The log adds counts,
 outliers by section, the points re-seeded under the tie rule, sections with several parts, and every
