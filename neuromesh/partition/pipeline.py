@@ -107,6 +107,7 @@ class Part:
     mean_sdf: float
     caps: dict[int, tuple[int, int]]  # junction id -> (first face, count) in mesh.faces
     section: str | None = None  # D-21: annotated section ("soma", "dendrite 3", "spine TS28"), None if none
+    face_sdf: np.ndarray | None = None  # SDF of each surface face (mesh.faces[:surface_faces]), for the viewer
 
     @property
     def filename(self) -> str:
@@ -186,6 +187,12 @@ class PartitionResult:
             json.dumps({"junctions": [j.to_record() for j in self.junctions]}, indent=2)
         )
         write_seg(out / "segment.seg", self.face_parts)
+        fs = out / "face_sdf.npz"
+        if all(p.face_sdf is not None for p in self.parts):
+            # one float32 per surface face of every part, parts in parts.json order (the viewer's thickness colours)
+            np.savez_compressed(fs, surface=np.concatenate([p.face_sdf for p in self.parts]).astype(np.float32))
+        elif fs.exists():
+            fs.unlink()
         pj = out / "points.json"
         if self.point_records is not None:
             pj.write_text(json.dumps({"points": self.point_records}, indent=1))
@@ -369,6 +376,7 @@ def partition_mesh(
             volume=signed_volume(pv, pf), area=float(m.area),
             mean_sdf=float(np.average(face_sdf[sel], weights=area_w)) if area_w.sum() > 0 else 0.0,
             caps=caps,
+            face_sdf=face_sdf[sel].astype(np.float32),
             section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
         ))
     empty_in_seg: list[int] = []
@@ -505,6 +513,7 @@ def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict
             "row": i + 2,  # line in the CSV (header is line 1)
             "object_name": points.names[i],
             "section": want,
+            "position": [round(float(x), 3) for x in points.xyz[i]],  # mesh units
             "distance": round(float(snap.distance[i]), 3),
             "distance_nm": round(float(snap.distance[i]) * opts.point_pixel_nm, 1),
             "distance_to_section": None if d_own is None else round(d_own, 3),
