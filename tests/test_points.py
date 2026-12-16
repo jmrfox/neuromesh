@@ -197,15 +197,22 @@ def test_holdout_accuracy(synthetic, synthetic_sdf):
 
 
 def test_spines_without_points_are_named(synthetic, synthetic_sdf, tmp_path):
-    """D-28: with points, a spine holding no used point stays a spine, named "spine NP<n>"
-    (by part id), and every part says whether it holds a point; without points nothing changes."""
+    """D-28: with points, a spine holding no point that guided the partition stays a spine,
+    named "spine NP<n>" (by part id), and every part says whether it holds a point; a section
+    whose points were all too far is logged with its nearest part; without points nothing changes."""
     from neuromesh import viz
 
     rows = [r for r in _rows(synthetic) if not r[0].startswith(("TS 2 ", "TS 3 "))]
-    rows.append(("TS 2 Synapses (V)", np.array([0.0, 60.0, 0.0])))  # an outlier: does not mark spine 2
+    top = synthetic.spines[1].base + synthetic.spines[1].axis * 57.0  # far above spine 2's head
+    rows.append(("TS 2 Synapses (V)", top))  # an outlier: does not mark spine 2
     names = [n for n, _ in rows]
     pts = PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
     r = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf, points=pts, **SMALL)
+    rec = r.point_records[-1]
+    assert not rec["used"]
+    assert r.log["point_sections_all_too_far"] == [
+        f"spine TS2: all 1 points too far from the surface; 1 nearest {rec['part_section']}"]
+    assert rec["part_section"].startswith("spine NP")  # spine 2, which holds no point
     assert r.checks.ok, r.checks.failures
     spines = [p for p in r.parts if p.label == "spine"]
     assert len(spines) == 3

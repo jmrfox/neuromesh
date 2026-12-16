@@ -213,12 +213,15 @@ mesh z = slice × `--points-z-scale` (default 13.917, the slice spacing over the
      belongs to one part. The section with more points keeps the triangle.
    - It would make a piece of its section under `--min-faces` faces apart from the rest: too small to be a part.
 
-**Spines with no points.** A spine part that holds no used point (outliers do not count) stays a spine: it may
-be a real spine nobody annotated. So that it is easy to tell apart when building a model, it is named `spine NP1`,
-`spine NP2`, ... in `parts.json`'s `section` (NP = no points, numbered by part id), and every part gets
-`has_points` (true or false). Both appear only in runs with `--points`. The log line
-`point_spines_without_points` gives the count. In the viewer these names show in grey, and "Mark spines with no
-points" colours those spines pink.
+**Spines with no points.** A spine part that holds no point that guided the partition (points too far from the
+surface, and unresolved points, do not count) stays a spine: it may be a real spine nobody annotated. So that it is
+easy to tell apart when building a model, it is named `spine NP1`, `spine NP2`, ... in `parts.json`'s `section`
+(NP = no points, numbered by part id), and every part gets `has_points` (true or false). Both appear only in runs
+with `--points`. The log line `point_spines_without_points` gives the count. A section whose points were all too
+far from the surface gets no part; `point_sections_all_too_far` names each one and the part most of its points are
+nearest to (for example `spine TS5: all 15 points too far from the surface; 8 nearest spine NP7`), which may be
+that section's structure. In the viewer the NP names show in grey, and "Mark spines with no points" colours those
+spines pink.
 
 `points.json` lists every point: its CSV row, section, distance to the surface (also in nm), whether it was used,
 the part it lies on and that part's section, whether it agrees, and why it is unresolved. The log adds counts,

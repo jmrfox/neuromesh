@@ -489,7 +489,8 @@ NO_POINTS_PREFIX = "spine NP"  # D-28: "spine NP1", "spine NP2", ... (NP = no po
 
 
 def _name_spines_without_points(parts: list[Part], log: dict) -> None:
-    """D-28: a spine part holding no used point keeps its spine label and is named
+    """D-28: a spine part holding no point that guided the partition (no seed: outliers and
+    unresolved points do not count) keeps its spine label and is named
     ``spine NP<n>``, numbered by part id, so it is easy to tell from annotated spines."""
     k = 0
     for p in parts:
@@ -497,7 +498,8 @@ def _name_spines_without_points(parts: list[Part], log: dict) -> None:
             k += 1
             p.section = f"{NO_POINTS_PREFIX}{k}"
     log["point_spines_without_points"] = (
-        f"{k} of {sum(p.label == M.SPINE for p in parts)} spines hold no used point (named {NO_POINTS_PREFIX}1..{k})"
+        f"{k} of {sum(p.label == M.SPINE for p in parts)} spines hold no point that guided the partition (points too far from the surface, "
+        f"and unresolved points, do not count; named {NO_POINTS_PREFIX}1..{k})"
         if k else f"0 of {sum(p.label == M.SPINE for p in parts)} spines")
 
 
@@ -554,6 +556,21 @@ def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict
     log["points_agreeing"] = (f"{sum(r['agrees'] for r in used)} of {len(used)} ({near} on their nearest spot, "
                               f"{sum(r['agrees'] for r in used) - near} within the tie distance; "
                               f"{sum(bool(r['unresolved']) for r in used)} unresolved)")
+    # Sections whose points were all too far from the surface get no part: name the part
+    # most of them are nearest to (it may be that section's structure, e.g. a "spine NP<n>").
+    far = {}
+    for r in recs:
+        far.setdefault(r["section"], []).append(r)
+    lost = []
+    for sec, rs in sorted(far.items(), key=lambda kv: PT._section_order(kv[0])):
+        if any(r["used"] for r in rs):
+            continue
+        near_parts = _count(r["part"] for r in rs)
+        q = max(sorted(near_parts), key=lambda q: near_parts[q])
+        name = parts[q].section or f"part {q} ({parts[q].label})"
+        lost.append(f"{sec}: all {len(rs)} points too far from the surface; {near_parts[q]} nearest {name}")
+    if lost:
+        log["point_sections_all_too_far"] = lost
     return recs
 
 
