@@ -283,7 +283,7 @@ def check_output_dir(out_dir, volume_tolerance: float = 0.005) -> CheckReport:
     meshes, caps, labels, sections = [], [], [], []
     for rec in sorted(parts["parts"], key=lambda r: r["id"]):
         labels.append(rec.get("label"))
-        sections.append(rec.get("section"))
+        sections.append(rec.get("section") if rec.get("has_points", True) else None)  # "spine NP<n>": no points
         m = trimesh.load(out / rec["file"], process=False)
         meshes.append((np.asarray(m.vertices), np.asarray(m.faces)))
         caps.append({c["junction"]: (c["first_face"], c["face_count"]) for c in rec["caps"]})

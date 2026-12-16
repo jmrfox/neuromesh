@@ -194,3 +194,43 @@ def test_holdout_accuracy(synthetic, synthetic_sdf):
     acc, conf = PT.holdout_accuracy(v, f, twin_halfedges(f, len(v)), synthetic_sdf, pts, folds=2, tie_distance=0.2)
     assert 0.0 <= acc <= 1.0
     assert all(a != b for a, b in conf)
+
+
+def test_spines_without_points_are_named(synthetic, synthetic_sdf, tmp_path):
+    """D-28: with points, a spine holding no point that guided the partition stays a spine,
+    named "spine NP<n>" (by part id), and every part says whether it holds a point; a section
+    whose points were all too far is logged with its nearest part; without points nothing changes."""
+    from neuromesh import viz
+
+    rows = [r for r in _rows(synthetic) if not r[0].startswith(("TS 2 ", "TS 3 "))]
+    top = synthetic.spines[1].base + synthetic.spines[1].axis * 57.0  # far above spine 2's head
+    rows.append(("TS 2 Synapses (V)", top))  # an outlier: does not mark spine 2
+    names = [n for n, _ in rows]
+    pts = PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
+    r = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf, points=pts, **SMALL)
+    rec = r.point_records[-1]
+    assert not rec["used"]
+    assert r.log["point_sections_all_too_far"] == [
+        f"spine TS2: all 1 points too far from the surface; 1 nearest {rec['part_section']}"]
+    assert rec["part_section"].startswith("spine NP")  # spine 2, which holds no point
+    assert r.checks.ok, r.checks.failures
+    spines = [p for p in r.parts if p.label == "spine"]
+    assert len(spines) == 3
+    np_spines = [p for p in spines if not p.has_points]
+    assert [p.section for p in np_spines] == ["spine NP1", "spine NP2"]
+    assert [p.id for p in np_spines] == sorted(p.id for p in np_spines)
+    assert [p.section for p in spines if p.has_points] == ["spine TS1"]
+    assert all(p.has_points for p in r.parts if p.label != "spine")
+    assert r.log["point_spines_without_points"].startswith("2 of 3 spines")
+    out = r.save(tmp_path / "run")
+    recs = json.loads((out / "parts.json").read_text())["parts"]
+    assert all(isinstance(rec["has_points"], bool) for rec in recs)
+    assert check_output_dir(out).ok
+    html = viz.build_viewer(out, tmp_path / "v.html").read_text(encoding="utf-8")
+    start = html.index("const META = ") + len("const META = ")
+    meta = json.loads(html[start: html.index(";\n", start)])
+    assert sorted(m["section"] for m in meta if m.get("noPoints")) == ["spine NP1", "spine NP2"]
+    # without points: no has_points, no NP names
+    plain = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf)
+    assert all(p.has_points is None and p.section is None for p in plain.parts)
+    assert "has_points" not in (plain.save(tmp_path / "plain") / "parts.json").read_text()

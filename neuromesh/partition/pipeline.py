@@ -107,6 +107,8 @@ class Part:
     mean_sdf: float
     caps: dict[int, tuple[int, int]]  # junction id -> (first face, count) in mesh.faces
     section: str | None = None  # D-21: annotated section ("soma", "dendrite 3", "spine TS28"), None if none
+    # D-28 (runs with points only): a part holds a used point; a spine without one is named "spine NP<n>"
+    has_points: bool | None = None
     face_sdf: np.ndarray | None = None  # SDF of each surface face (mesh.faces[:surface_faces]), for the viewer
 
     @property
@@ -138,7 +140,8 @@ class PartitionResult:
             [j.to_record() for j in self.junctions],
             self.input_volume,
             labels=[p.label for p in self.parts],
-            sections=[p.section for p in self.parts] if self.point_records is not None else None,
+            sections=([p.section if p.has_points else None for p in self.parts]
+                      if self.point_records is not None else None),  # D-28: NP spines are not annotated
         )
         if self.point_records is not None:
             bad = [r for r in self.point_records if r["used"] and not r["agrees"] and not r["unresolved"]]
@@ -174,6 +177,7 @@ class PartitionResult:
                 "area": float(p.area),
                 "mean_sdf": float(p.mean_sdf),
                 "section": p.section,
+                **({} if p.has_points is None else {"has_points": p.has_points}),
                 "file": f"parts/{p.filename}",
                 "caps": [
                     {"junction": int(j), "first_face": int(s), "face_count": int(k)}
@@ -378,7 +382,10 @@ def partition_mesh(
             caps=caps,
             face_sdf=face_sdf[sel].astype(np.float32),
             section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
+            has_points=(tree.sections[i] >= 0) if guidance is not None and tree.sections else None,
         ))
+    if guidance is not None:
+        _name_spines_without_points(parts, log)
     empty_in_seg: list[int] = []
     face_parts = _labels_on_input(state, len(faces), empty_in_seg)
     if empty_in_seg:
@@ -478,6 +485,24 @@ def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, po
     return tree, g
 
 
+NO_POINTS_PREFIX = "spine NP"  # D-28: "spine NP1", "spine NP2", ... (NP = no points)
+
+
+def _name_spines_without_points(parts: list[Part], log: dict) -> None:
+    """D-28: a spine part holding no point that guided the partition (no seed: outliers and
+    unresolved points do not count) keeps its spine label and is named
+    ``spine NP<n>``, numbered by part id, so it is easy to tell from annotated spines."""
+    k = 0
+    for p in parts:
+        if p.label == M.SPINE and not p.has_points:
+            k += 1
+            p.section = f"{NO_POINTS_PREFIX}{k}"
+    log["point_spines_without_points"] = (
+        f"{k} of {sum(p.label == M.SPINE for p in parts)} spines hold no point that guided the partition (points too far from the surface, "
+        f"and unresolved points, do not count; named {NO_POINTS_PREFIX}1..{k})"
+        if k else f"0 of {sum(p.label == M.SPINE for p in parts)} spines")
+
+
 def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict]:
     """Where each point ends up on the final parts' surfaces (caps excluded).
 
@@ -531,6 +556,21 @@ def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict
     log["points_agreeing"] = (f"{sum(r['agrees'] for r in used)} of {len(used)} ({near} on their nearest spot, "
                               f"{sum(r['agrees'] for r in used) - near} within the tie distance; "
                               f"{sum(bool(r['unresolved']) for r in used)} unresolved)")
+    # Sections whose points were all too far from the surface get no part: name the part
+    # most of them are nearest to (it may be that section's structure, e.g. a "spine NP<n>").
+    far = {}
+    for r in recs:
+        far.setdefault(r["section"], []).append(r)
+    lost = []
+    for sec, rs in sorted(far.items(), key=lambda kv: PT._section_order(kv[0])):
+        if any(r["used"] for r in rs):
+            continue
+        near_parts = _count(r["part"] for r in rs)
+        q = max(sorted(near_parts), key=lambda q: near_parts[q])
+        name = parts[q].section or f"part {q} ({parts[q].label})"
+        lost.append(f"{sec}: all {len(rs)} points too far from the surface; {near_parts[q]} nearest {name}")
+    if lost:
+        log["point_sections_all_too_far"] = lost
     return recs
 
 
