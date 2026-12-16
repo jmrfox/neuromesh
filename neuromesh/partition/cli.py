@@ -16,7 +16,7 @@ import numpy as np
 from . import merge as M
 from . import points as PT
 from .io import InputMeshError, load_mesh, read_sdf, read_seg, write_sdf
-from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, fold_text, partition_mesh
+from .pipeline import DEFAULT_MAX_SMOOTHING_WINDOW, partition_mesh
 from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS
 from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA
 
@@ -112,10 +112,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="how strongly concave creases block the spread of labels")
     pt.add_argument("--points-gamma", type=float, default=PT.DEFAULT_GAMMA,
                     help="how strongly changes in thickness (log SDF) block the spread of labels")
-    pt.add_argument("--fold-unmarked-spines", action="store_true",
-                    help="a spine with no point on it (outliers ignored) joins the soma or dendrite it grows "
-                    "from instead of staying a part of its own; one carrying a tunnel is folded too and "
-                    "logged (needs --points)%(default).0s")
     pt.add_argument("--points-cv", type=int, default=0, metavar="FOLDS",
                     help="also report how well hidden points are predicted from the others (k-fold "
                     "cross-validation; 0 = off)")
@@ -148,7 +144,6 @@ def _partition(args, mesh, sdf, segments, fov_box, points):
         point_max_distance=args.points_max_distance, point_tie_distance=args.points_tie_distance,
         point_beta=args.points_beta,
         point_gamma=args.points_gamma, point_pixel_nm=args.points_pixel_nm,
-        **({"fold_unmarked_spines": True} if args.fold_unmarked_spines else {}),
     )
 
 
@@ -158,9 +153,6 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     if not args.fov_margin >= 0:  # (also rejects nan)
         print(f"error: --fov-margin must be >= 0, got {args.fov_margin}", file=sys.stderr)
-        return 2
-    if args.fold_unmarked_spines and not args.points:
-        print("error: --fold-unmarked-spines needs --points (it folds spines that hold no point)", file=sys.stderr)
         return 2
     fov_box = args.fov_box
     if fov_box is not None and fov_box != "auto":
@@ -219,10 +211,6 @@ def main(argv: list[str] | None = None) -> int:
         result.log["points_cv_confusions"] = {f"{a} -> {b}": n for (a, b), n in
                                               sorted(conf.items(), key=lambda kv: -kv[1])}
         log(f"points: {args.points_cv}-fold held-out accuracy {acc:.3f}")
-    if args.fold_unmarked_spines:
-        log(f"fold-unmarked-spines: {fold_text(result.log['fold_unmarked_spines'])}")
-        for t in result.tunnels_folded:
-            log(f"note: {t}")
     out = result.save(args.output_dir)
     if args.write_sdf:
         write_sdf(Path(out) / "sdf.sdf", result.sdf)

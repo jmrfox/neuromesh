@@ -36,6 +36,7 @@ PAGE = r"""<!doctype html>
   <label><input type="checkbox" id="hilite" checked> Highlight changed parts</label>
   <label id="holeLabelsRow" class="hidden"><input type="checkbox" id="holeLabels" checked> Hole names (T1, T2, …)</label>
   <label id="sectionRow" class="hidden"><input type="checkbox" id="sectionLabels"> Section names (e.g. TS28)</label>
+  <label id="npRow" class="hidden"><input type="checkbox" id="npMark"> Mark spines with no points (NP, pink)</label>
  </div>
  <div class="row"><b style="width:100%">Show:</b>
   <label><input type="checkbox" class="show" value="soma" checked> soma</label>
@@ -70,6 +71,7 @@ const FIG = __FIG__;
 const META = __META__;
 const CFG = __CONFIG__;
 const N = CFG.nMesh, SDF = CFG.sdf, COLORS = CFG.colors;
+const NP_COLOR = "#f783ac";  // D-28: spines with no points, when marked
 const KEY = "neuromesh-labels:" + CFG.key;
 const LABELS = ["soma","dendrite","spine","unsure"];
 let labels = META.map(m => m.orig);
@@ -90,6 +92,7 @@ function shade(hex, i){ // small per-part lightness variation, so neighbours of 
   return `rgb(${r},${g},${b})`;
 }
 function colorOf(i){
+  if (META[i].noPoints && labels[i]==="spine" && document.getElementById("npMark").checked) return NP_COLOR;
   const changed = labels[i]!==META[i].orig && document.getElementById("hilite").checked;
   return changed ? COLORS[labels[i]] : shade(COLORS[labels[i]], i);
 }
@@ -201,7 +204,7 @@ function flash(i){
 function showInfo(i){
   const m=META[i];
   let h = `<b>part ${m.id}</b> ${tag(labels[i])}${labels[i]!==m.orig?` (was ${tag(m.orig)})`:""}`;
-  if (m.section) h += ` · section <b>${esc(m.section)}</b>`;
+  if (m.section) h += ` · section <b>${esc(m.section)}</b>${m.noPoints?" (no points on it)":""}`;
   h += `<br>${m.faces.toLocaleString()} faces · ${m.areaPct}% of surface · ${SDF?`median SDF ${m.median} (mean ${m.sdf})`:`mean SDF ${m.sdf}`}<br>`;
   h += `parent: ${parentText(m)}<br>children: ${m.children.length? m.children.map(c=>c+" ("+labels[c]+")").join(", "):"none"}`;
   if (m.points) h += `<br>annotated points on it: ${m.points.agree} of its own section, ${m.points.other} of another`;
@@ -230,6 +233,7 @@ document.getElementById("undo").onclick=()=>{ const h=history.pop(); if(!h) retu
 document.getElementById("reset").onclick=()=>{ if(!confirm("Reset every part to its original label?")) return; labels=META.map(m=>m.orig); history=[]; save(); restyleAll(); };
 document.getElementById("seeThrough").onclick=e=>{ opacity = opacity===1?0.35:1; e.target.textContent = opacity===1?"See-through":"Solid"; restyleAll(); };
 document.getElementById("hilite").onchange=restyleAll;
+document.getElementById("npMark").onchange=restyleAll;
 document.querySelectorAll(".show").forEach(c=>c.onchange=restyleAll);
 
 // optional layers: hole markers, annotated points, section names
@@ -249,6 +253,12 @@ const layerNotes = [];
   }
   if (CFG.pointsUnplaced && !CFG.points) layerNotes.push(`This run's points.json was written before point positions were saved, so its ${CFG.pointsUnplaced} points cannot be drawn: rerun the partition to see them.`);
   if (CFG.points) layerNotes.push(`${CFG.points} annotated points: green on their own section, red on another, amber unresolved, grey not used. Click a legend entry to hide a group.`);
+}
+{ const np = META.filter(m=>m.noPoints).length;  // D-28: spines with no used point ("spine NP<n>")
+  if (np) {
+    document.getElementById("npRow").classList.remove("hidden");
+    layerNotes.push(`${np} spine(s) hold no annotated point: named NP1, NP2, … (grey section names; tick "Mark spines with no points" to colour them pink).`);
+  }
 }
 document.getElementById("layers").textContent = layerNotes.join(" ");
 

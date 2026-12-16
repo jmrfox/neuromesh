@@ -302,6 +302,8 @@ def build_viewer(results_dir: str | Path, out_html: str | Path | None = None, *,
             "parent": parent.get(p["id"]), "children": children.get(p["id"], []),
             "section": p.get("section"), "points": on_part.get(p["id"]),
         }
+        if p.get("has_points") is False and p["label"] == "spine":
+            rec["noPoints"] = True  # D-28: a "spine NP<n>"
         if sdf is not None:
             face, hist_vals = sdf[0][p["id"]], sdf[1][p["id"]]
             ok = hist_vals[np.isfinite(hist_vals)]
@@ -381,8 +383,13 @@ def build_viewer(results_dir: str | Path, out_html: str | Path | None = None, *,
         cs = np.array(cs, dtype=np.float32)
         traces.append(go.Scatter3d(
             x=cs[:, 0], y=cs[:, 1], z=cs[:, 2], mode="text", name="Section names", showlegend=False,
-            text=[short_section(p["section"]) for p in sec_parts], textfont=dict(size=11, color="#1f2328"),
-            hovertext=[f"part {p['id']}: section {p['section']}" for p in sec_parts], hoverinfo="text"))
+            text=[short_section(p["section"]) for p in sec_parts],
+            # D-28: names of spines with no points ("NP3") in grey, the annotated ones in black
+            textfont=dict(size=11, color=["#8c959f" if p.get("has_points") is False else "#1f2328"
+                                          for p in sec_parts]),
+            hovertext=[f"part {p['id']}: section {p['section']}"
+                       + (" (no points on it)" if p.get("has_points") is False else "") for p in sec_parts],
+            hoverinfo="text"))
 
     fig = go.Figure(traces)
     fig.update_layout(

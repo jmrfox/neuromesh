@@ -196,141 +196,34 @@ def test_holdout_accuracy(synthetic, synthetic_sdf):
     assert all(a != b for a, b in conf)
 
 
-def _one_marked_spine(neuron):
-    """Points on the soma, both dendrites and spine 1 only: spines 2 and 3 hold no point."""
-    rows = [r for r in _rows(neuron) if not r[0].startswith(("TS 2 ", "TS 3 "))]
-    rows.append(("TS 2 Synapses (V)", np.array([0.0, 60.0, 0.0])))  # an outlier: ignored, spine 2 stays unmarked
-    names = [n for n, _ in rows]
-    return PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
+def test_spines_without_points_are_named(synthetic, synthetic_sdf, tmp_path):
+    """D-28: with points, a spine holding no used point stays a spine, named "spine NP<n>"
+    (by part id), and every part says whether it holds a point; without points nothing changes."""
+    from neuromesh import viz
 
-
-def test_fold_unmarked_spines(synthetic, synthetic_sdf, tmp_path):
-    pts = _one_marked_spine(synthetic)
-    kw = dict(cut_mode="plane", sdf=synthetic_sdf, points=pts, **SMALL)
-    off = partition_mesh(synthetic.mesh, **kw)
-    on = partition_mesh(synthetic.mesh, fold_unmarked_spines=True, **kw)
-    spines = lambda r: [p for p in r.parts if p.label == "spine"]
-    # without the option both point-less spines stay parts of their own
-    assert len(spines(off)) == 3
-    assert sorted(str(p.section) for p in spines(off)) == ["None", "None", "spine TS1"]
-    # with it they join their dendrite; the marked spine stays
-    assert [p.section for p in spines(on)] == ["spine TS1"]
-    assert len(on.parts) == len(off.parts) - 2
-    assert on.checks.ok, on.checks.failures
-    assert on.tunnels_folded == []
-    assert on.log["fold_unmarked_spines"] == dict(folded=2, into_soma=0, into_dendrite=2, into_spine=0, kept=0,
-                                                  with_tunnel=0)
-    folds = [c for c in on.log["spine_merges"] if c["kind"] == "unmarked_spine_folded"]
-    assert len(folds) == 2 and all(on.parts[c["part"]].label == "dendrite" for c in folds)
-    assert set(on.face_parts.tolist()) == set(range(len(on.parts)))
-    out = on.save(tmp_path / "on")
-    recs = json.loads((out / "parts.json").read_text())["parts"]
-    assert sum(r["folded_spines"]["count"] for r in recs) == 2
-    assert "fold-unmarked-spines: 2 spines folded" in (out / "partition_log.txt").read_text()
-    # off: no trace of the option in the outputs (as before it existed)
-    out = off.save(tmp_path / "off")
-    assert "folded_spines" not in (out / "parts.json").read_text()
-    assert "fold_unmarked_spines" not in (out / "partition_log.txt").read_text()
-
-
-def test_fold_unmarked_spines_needs_points(synthetic, synthetic_sdf, tmp_path):
-    with pytest.raises(ValueError, match="needs points"):
-        partition_mesh(synthetic.mesh, sdf=synthetic_sdf, fold_unmarked_spines=True)
-    path = tmp_path / "in.obj"
-    synthetic.mesh.export(path)
-    assert main(["--input", str(path), "--output-dir", str(tmp_path / "o"), "--fold-unmarked-spines",
-                 "--quiet"]) == 2
-
-
-# -- fold_unmarked_spines on hand-made parts: spine 1 of the synthetic neuron cut into neck and head
-
-
-def _neck_head_regularizer(neuron, seed_neck: bool):
-    """A guided regularizer on: soma 0, +x dendrite 1, -x dendrite 2, spine 1's neck 3 and head 4.
-    Soma faces are seeded (section 0, soma); with ``seed_neck`` the neck is a marked spine (section 1)."""
-    from neuromesh.partition import merge as M
-    from neuromesh.partition.topology import twin_halfedges
-
-    m = neuron.mesh
-    V, F = np.asarray(m.vertices), np.asarray(m.faces)
-    c = V[F].mean(1)
-    s = neuron.spines[0]
-    t = (c - s.base) @ s.axis
-    radial = np.linalg.norm((c - s.base) - np.outer(t, s.axis), axis=1)
-    on_spine = (t > -0.05) & (radial < s.head_radius * 1.6)
-    labels = np.where(c[:, 0] > neuron.soma_radius + 0.5, 1, np.where(c[:, 0] < -neuron.soma_radius - 0.5, 2, 0))
-    labels[on_spine & (t < s.neck_length * 0.7)] = 3
-    labels[on_spine & (t >= s.neck_length * 0.7)] = 4
-    seed = np.full(len(F), -1)
-    seed[labels == 0] = 0
-    if seed_neck:
-        seed[labels == 3] = 1
-    areas = 0.5 * np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
-    r = M._Regularizer(F, twin_halfedges(F, len(V)), labels, 0, 1, M.RegularizeReport(), sdf=np.ones(len(F)),
-                       face_areas=areas, rule=M.KindRule(), vertices=V, seed_section=seed,
-                       section_kinds=["soma", "spine"], fold_unmarked_spines=True)
-    kinds = ["soma", "dendrite", "dendrite", "spine", "spine"]
-    return r, kinds, labels
-
-
-def test_fold_unmarked_chain(synthetic):
-    """A point-less head on a point-less neck on a dendrite: the neck folds first, the head
-    waits a pass and then follows it, so both end up in the dendrite."""
-    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=False)
-    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
-    assert (r.labels[labels == 3] == 1).all() and (r.labels[labels == 4] == 4).all()  # the head waited
-    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
-    assert (r.labels[labels == 4] == 1).all()
-    assert [c["kind"] for c in r.report.cases] == ["unmarked_spine_folded"] * 2
-    assert r.unmarked_spine_faces[(labels == 3) | (labels == 4)].all()
-
-
-def test_fold_unmarked_into_marked_spine(synthetic):
-    """A point-less head on a marked neck joins that spine, which keeps its section."""
-    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=True)
-    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
-    assert (r.labels[labels == 4] == 3).all()
-    assert r.part_sections()[3] == 1
-    assert [c["kind"] for c in r.report.cases] == ["unmarked_spine_folded_into_spine"]
-    assert not r.unmarked_spine_faces.any()  # nothing moved into a soma or dendrite
-    assert not r.merge_unmarked_spines(r.loops_by_part(), kinds)  # the marked spine itself stays
-
-
-def test_fold_unmarked_kept_when_only_spines_to_lean_on(synthetic):
-    """Point-less spines with nothing to join (every neighbour a point-less spine; here every
-    part is called one) are merged pairwise and kept, with the reason, and not folded later."""
-    r, kinds, labels = _neck_head_regularizer(synthetic, seed_neck=False)
-    r.seed_section[:] = -1
-    r.locked[:] = False
-    kinds = ["spine"] * 5
-    assert r.merge_unmarked_spines(r.loops_by_part(), kinds)
-    kept = [c for c in r.report.cases if c["kind"] == "unmarked_spine_kept"]
-    assert kept and all("no soma, dendrite or marked-spine parent" in c["reason"] for c in kept)
-    assert not any(c["kind"].startswith("unmarked_spine_folded") for c in r.report.cases)
-    assert not r.unmarked_spine_faces.any()
-    n = len(np.unique(r.labels))
-    assert n < 5 and r.kept_unmarked.any()
-
-
-def test_fold_unmarked_spine_with_tunnel():
-    """A point-less handle spine (two necks: a tunnel) is folded anyway: the tunnel is
-    reported as intentional for its dendrite, and no_tunnel_moved stays True."""
-    pytest.importorskip("manifold3d")
-    from neuromesh.partition.sdf import compute_sdf
-    from neuromesh.partition.synthetic import make_synthetic_neuron
-
-    syn = make_synthetic_neuron(spine_positions=((+1, 11.0, 0.0),), handle_spines=((+1, 16.0, 90.0),))
-    rows = [r for r in _rows(syn) if not r[0].startswith("TS 2 ")]
+    rows = [r for r in _rows(synthetic) if not r[0].startswith(("TS 2 ", "TS 3 "))]
+    rows.append(("TS 2 Synapses (V)", np.array([0.0, 60.0, 0.0])))  # an outlier: does not mark spine 2
     names = [n for n, _ in rows]
     pts = PT.AnnotatedPoints(np.array([p for _, p in rows]), names, [PT.normalize_section(n) for n in names])
-    r = partition_mesh(syn.mesh, cut_mode="edge", sdf=compute_sdf(syn.mesh).values, points=pts,
-                       fold_unmarked_spines=True, **SMALL)
+    r = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf, points=pts, **SMALL)
     assert r.checks.ok, r.checks.failures
-    assert r.checks.no_tunnel_moved
-    assert [p.section for p in r.parts if p.label == "spine"] == ["spine TS1"]
-    case = next(c for c in r.log["spine_merges"] if c["kind"] == "unmarked_spine_folded_with_tunnel")
-    parent = r.parts[case["part"]]
-    assert parent.label == "dendrite"
-    assert r.tunnels_folded and f"part {parent.id} (dendrite)" in r.tunnels_folded[0]
-    assert r.tunnels_folded[0] in r.checks.warnings
-    assert r.log["fold_unmarked_spines"]["with_tunnel"] == 1
+    spines = [p for p in r.parts if p.label == "spine"]
+    assert len(spines) == 3
+    np_spines = [p for p in spines if not p.has_points]
+    assert [p.section for p in np_spines] == ["spine NP1", "spine NP2"]
+    assert [p.id for p in np_spines] == sorted(p.id for p in np_spines)
+    assert [p.section for p in spines if p.has_points] == ["spine TS1"]
+    assert all(p.has_points for p in r.parts if p.label != "spine")
+    assert r.log["point_spines_without_points"].startswith("2 of 3 spines")
+    out = r.save(tmp_path / "run")
+    recs = json.loads((out / "parts.json").read_text())["parts"]
+    assert all(isinstance(rec["has_points"], bool) for rec in recs)
+    assert check_output_dir(out).ok
+    html = viz.build_viewer(out, tmp_path / "v.html").read_text(encoding="utf-8")
+    start = html.index("const META = ") + len("const META = ")
+    meta = json.loads(html[start: html.index(";\n", start)])
+    assert sorted(m["section"] for m in meta if m.get("noPoints")) == ["spine NP1", "spine NP2"]
+    # without points: no has_points, no NP names
+    plain = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf)
+    assert all(p.has_points is None and p.section is None for p in plain.parts)
+    assert "has_points" not in (plain.save(tmp_path / "plain") / "parts.json").read_text()

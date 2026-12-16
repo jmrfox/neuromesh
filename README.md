@@ -213,18 +213,12 @@ mesh z = slice × `--points-z-scale` (default 13.917, the slice spacing over the
      belongs to one part. The section with more points keeps the triangle.
    - It would make a piece of its section under `--min-faces` faces apart from the rest: too small to be a part.
 
-**Folding point-less spines (opt-in).** Some parts come out as spines although no point lies on them. They may be
-real spines nobody annotated, so they are kept by default. `--fold-unmarked-spines` instead joins such a spine to
-what it grows from (the neighbour it shares the most border with), before any cut is made, so the caps and checks
-are computed on the final parts. That is the soma or a dendrite, or a marked spine it sits on (touching spine
-pieces are one spine, which keeps its section); a point-less spine sitting on another point-less spine follows it.
-Point-less spines that lean only on each other, with no soma, dendrite or marked spine to join, are merged into
-one spine and kept, with the reason in the log. Outlier points do not count as marking a spine. A spine that
-carries a tunnel (a handle in its surface, or a second contact) is folded too, since that is what the option asks
-for; the tunnel then sits in a soma or dendrite part, which the log records part by part as intentional (a warning,
-not a check failure). The log line `fold-unmarked-spines:` counts the folds into the soma, dendrites and spines,
-and the kept ones; each part in `parts.json` gets `folded_spines` (how many spines it received, and how many of
-those had a tunnel).
+**Spines with no points.** A spine part that holds no used point (outliers do not count) stays a spine: it may
+be a real spine nobody annotated. So that it is easy to tell apart when building a model, it is named `spine NP1`,
+`spine NP2`, ... in `parts.json`'s `section` (NP = no points, numbered by part id), and every part gets
+`has_points` (true or false). Both appear only in runs with `--points`. The log line
+`point_spines_without_points` gives the count. In the viewer these names show in grey, and "Mark spines with no
+points" colours those spines pink.
 
 `points.json` lists every point: its CSV row, section, distance to the surface (also in nm), whether it was used,
 the part it lies on and that part's section, whether it agrees, and why it is unresolved. The log adds counts,
