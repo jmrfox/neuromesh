@@ -149,16 +149,22 @@ spine's base reads as thick as the soma:
   dendrite part has a tunnel, a patch is grown over the part from each junction loop (attachment or contact) of
   each spine attached to it, one loop at a time, to the smallest patch whose move to the spine removes a tunnel
   (judged with the boundary as it will be cut, and with any smaller piece of the part the patch cuts off going
-  along). One loop at a time because fronts from several loops can meet and close a loop that is no spine base. The patch moves only if it is as thin as a spine and close to
-  the junction: its median SDF, on a log scale from the spine's median (0) to the part's (1), scores under 0.5, and
-  it reaches at most 4 junction radii (`sqrt(loop area / pi)`). A second tunnel next to the same loop is judged on
-  the faces added since the first move only. A patch holding another section's points (D-21) or touching a third part does not move. The part graph is
-  then rebuilt (moves are undone if the soma/dendrite tunnels did not drop by exactly the moved count), and the
-  junctions between the spine and that parent keep their edge boundary in plane mode (a plane could hand the base
-  back). The log has `spine_base_fix` with one line per tunnel (moved: into which spine, score, reach; or left:
-  why), and the spine's record in `parts.json` gets `spine_base_from`. Artifact holes (thick, or far from any
-  junction) stay; on `cell_wrapped_simplified_1cc.obj` the rule was set on one real case (the base of TS15), so
-  check its lines.
+  along). One loop at a time, because fronts from several loops can meet and close a loop that is no spine base.
+  The patch moves only if it is as thin as a spine and close to the junction: its median SDF, on a log scale from
+  the spine's median (0) to the part's (1), scores under 0.5, and it reaches at most 4 junction radii
+  (`sqrt(loop area / pi)`). The scale must be long enough to trust: a spine whose parent's median SDF is under twice
+  its own is not tried ("too alike in thickness"). Tunnels are taken one per step: a second tunnel next to the same
+  loop is judged on the faces added since the first move only, and a step that would take two at once backs off;
+  if it cannot separate them, both stay. A patch holding another section's points (D-21) or touching a third part
+  does not move. The part graph is then rebuilt with the old part ids; the moves are undone if the soma/dendrite
+  tunnels did not drop by exactly the moved count or a face away from the moved patches changed part. In plane
+  mode the junction loops the moved faces touch keep their edge boundary (a plane could hand the base back). The
+  log has `spine_base_fix` with one line per tunnel in a soma/dendrite part (moved: into which spine, score,
+  reach; left: why, including "no spine attached to this part"). A reason that measured a patch is kept only if
+  that patch still removes a tunnel after the moves; with several tunnels left in one part, the reasons are the
+  part's, matched to its tunnels in that order rather than located. The spine's record in `parts.json` gets
+  `spine_base_from`. Artifact holes (thick, or far from any junction) stay; on `cell_wrapped_simplified_1cc.obj`
+  the rule was set on one real case (the base of TS15), so check its lines.
 - The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
   `no_tunnel_moved` fails if the D-16 or D-20 merges raised the genus of a soma or dendrite part's surface. It compares
   each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already

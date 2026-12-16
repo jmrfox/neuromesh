@@ -137,10 +137,62 @@ def test_artifact_handle_far_from_a_joint_is_left(toric):
     tree, res = _fix(toric, _segments(toric, toric_part=False), _sdf(toric))
     assert sum(res.tunnels.values()) == 2  # the ring and the handle through the head
     assert res.moves == []
-    assert {a.order for a in res.attempts} == {2}  # no spine's patch within reach removes it
+    assert res.attempts == []  # no spine's patch within reach removes either
+    assert all("no spine's patch within 4" in a.reason for rs in res.reasons.values() for a in rs)
     assert np.array_equal(res.labels, tree.labels)
 
 
 def test_cli_switch():
     assert build_parser().parse_args(["--input", "a", "--output-dir", "b"]).spine_base_fix is True
     assert build_parser().parse_args(["--input", "a", "--output-dir", "b", "--no-spine-base-fix"]).spine_base_fix is False
+
+
+def test_parent_about_as_thin_as_the_spine_is_left(toric):
+    """F-1: the score's scale is too short when the parent is barely thicker than the spine."""
+    sdf = _sdf(toric)
+    sdf[sdf == 2.0] = 0.6  # the dendrites: 1.5 times the spine's 0.4
+    tree, res = _fix(toric, _segments(toric), sdf)
+    assert res.moves == []
+    assert [a.reason for rs in res.reasons.values() for a in rs][0].startswith("{spine} and the parent are too alike")
+
+
+def test_part_with_a_tunnel_and_no_spine_is_counted():
+    """F-3: a tunnel in a part with no spine attached is counted and gets its reason."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((-1, 14.0, 200.0),), handle_spines=((+1, 11.0, 0.0),))
+    tree, res = _fix(syn, _segments(syn, toric_part=False), _sdf(syn))
+    plus = int(tree.labels[np.argmax(syn.mesh.triangles_center[:, 0])])  # the +x dendrite: no spine on it
+    assert res.tunnels.get(plus) == 1
+    assert [a.reason for a in res.reasons[plus]] == ["no spine attached to this part"]
+
+
+def test_two_rings_are_taken_one_at_a_time_and_nothing_else_moves():
+    """F-2 and F-8: two bars make two rings at the base; each is judged and logged on its own, and
+    every face outside the moved patch keeps its part."""
+    pytest.importorskip("manifold3d")
+    from neuromesh.partition import pipeline as PL
+    from neuromesh.partition.pipeline import PartitionOptions
+    from neuromesh.partition.synthetic import make_synthetic_neuron
+
+    syn = make_synthetic_neuron(spine_positions=((+1, 17.0, 90.0), (-1, 14.0, 200.0)),
+                                handle_spines=((+1, 11.0, 0.0),), handle_bridge=(0.1, 0.24),
+                                handle_bridge_radius=0.04)
+    m = syn.mesh
+    f = np.asarray(m.faces, dtype=np.int64)
+    v = np.asarray(m.vertices)
+    twin = twin_halfedges(f, len(v))
+    sdf = _sdf(syn)
+    tree = build_part_graph(v, f, twin, _segments(syn), 0, sdf, m.area_faces, rule=KindRule(), min_faces=10)
+    report = PL._SpineBaseReport()
+    log = {}
+    new = PL._fix_spine_bases(v, f, twin, sdf, m.area_faces, tree, None, PartitionOptions(min_faces=10), log, report)
+    assert log["spine_base_fix"].startswith("moved 2 of 2"), log
+    moved = [e for e in report.entries if "score" in e]
+    assert len(moved) == 2 and len(report.entries) == 2  # one line per tunnel
+    rec = [r for rs in report.records.values() for r in rs]
+    assert len(rec) == 1 and rec[0]["tunnels"] == 2 and len(rec[0]["thickness_scores"]) == 2
+    changed = new.labels != tree.labels
+    assert changed.any() and set(new.labels[changed].tolist()) == {moved[0]["spine"]}
+    assert set(tree.labels[changed].tolist()) == {moved[0]["part"]}

@@ -58,7 +58,7 @@ def make_synthetic_neuron(
     handle_spines: tuple[tuple[int, float, float], ...] = (),
     soma_spines: tuple[tuple[float, float, float, float], ...] = (),
     stubs: tuple[tuple[float, float, float, float], ...] = (),
-    handle_bridge: float = 0.0,
+    handle_bridge: float | tuple[float, ...] = 0.0,
     handle_bridge_radius: float | None = None,
 ) -> SyntheticNeuron:
     """Build the neuron.  ``spine_positions`` are (side, distance from soma centre, angle in degrees).
@@ -68,7 +68,7 @@ def make_synthetic_neuron(
     radius, length): a dendrite branch from the soma ending in a hemisphere, with a spine
     (same neck and head as the others) standing on its tip.  ``handle_bridge`` > 0: a bar (radius
 ``handle_bridge_radius``, default the neck's) joins each handle spine's two necks at that height
-above the dendrite surface."""
+above the dendrite surface (several heights: one bar each)."""
     from manifold3d import Manifold
 
     seg_big = 96
@@ -104,8 +104,9 @@ above the dendrite surface."""
             neck2 = Manifold.cylinder(float(np.linalg.norm(d)), neck_radius, neck_radius, seg_small)
             neck2 = neck2.transform(np.hstack([_rotation_to(np.array([0.0, 0.0, 1.0]), d), start2[:, None]]))
             body = body + neck2
-            if handle_bridge > 0:
-                p1 = base + axis * handle_bridge
+            heights = handle_bridge if isinstance(handle_bridge, tuple) else (handle_bridge,)
+            for h in (h for h in heights if h > 0):
+                p1 = base + axis * h
                 u = d / np.linalg.norm(d)
                 p2 = start2 + u * ((p1 - start2) @ axis) / (u @ axis)  # second neck at the same height
                 br = neck_radius if handle_bridge_radius is None else handle_bridge_radius

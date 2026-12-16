@@ -361,13 +361,11 @@ def partition_mesh(
         done()
         done = stage("points")
         tree, guidance = _guide(vertices, faces, twin, sdf_values, areas, tree, points, opts, log)
-    spine_base_lines: list[str] = []
-    spine_base_from: dict[int, list[dict]] = {}
+    spine_base = _SpineBaseReport()
     if opts.spine_base_fix:
         done()
         done = stage("spine_base")
-        tree = _fix_spine_bases(vertices, faces, twin, sdf_values, areas, tree, guidance, opts, log,
-                                spine_base_lines, spine_base_from)
+        tree = _fix_spine_bases(vertices, faces, twin, sdf_values, areas, tree, guidance, opts, log, spine_base)
     tunnels_moved = _tunnels_moved(faces, tree)
     done()
 
@@ -377,8 +375,7 @@ def partition_mesh(
         used = np.flatnonzero(guidance.used)
         used = used[~np.isin(used, list(guidance.unresolved))]
         state.pins = (guidance.seed_position[used], tree.labels[guidance.seed_face[used]])
-    junctions = cut_and_cap(state, tree, opts, edge_pairs={frozenset((r["from_part"], sid))
-                                                          for sid, rs in spine_base_from.items() for r in rs})
+    junctions = cut_and_cap(state, tree, opts, edge_junctions=spine_base.edge_junctions)
     done()
 
     done = stage("assemble")
@@ -403,7 +400,7 @@ def partition_mesh(
             face_sdf=face_sdf[sel].astype(np.float32),
             section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
             has_points=(tree.sections[i] >= 0) if guidance is not None and tree.sections else None,
-            spine_base_from=spine_base_from.get(i),
+            spine_base_from=spine_base.records.get(i),
         ))
     if guidance is not None:
         _name_spines_without_points(parts, log)
@@ -434,7 +431,8 @@ def partition_mesh(
         done()
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
                              log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved,
-                             point_records=point_records, spine_base_lines=spine_base_lines)
+                             point_records=point_records,
+                             spine_base_lines=spine_base.lines(parts))
     done = stage("checks")
     result.run_checks()
     done()
@@ -595,20 +593,44 @@ def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict
     return recs
 
 
+@dataclass
+class _SpineBaseReport:
+    """D-29 outcome, in the final part ids; the log lines are written once the parts have their names."""
+
+    entries: list[dict] = field(default_factory=list)  # one per tunnel: part, spine, and score/reach or reason
+    records: dict[int, list[dict]] = field(default_factory=dict)  # spine part id -> what it took (parts.json)
+    edge_junctions: set[int] = field(default_factory=set)  # junctions (graph order) that keep their edge boundary
+
+    def lines(self, parts: list[Part]) -> list[str]:
+        def name(pid):
+            p = parts[pid]
+            return f"part {pid} ({p.label}{', ' + p.section if p.section else ''})"
+
+        out = []
+        for e in self.entries:
+            if "score" in e:
+                out.append(f"tunnel in {name(e['part'])}: moved into spine {name(e['spine'])}: thickness score "
+                           f"{e['score']:.2f}, reach {e['reach']:.1f} junction radii")
+            else:
+                spine = f"spine {name(e['spine'])}" if e["spine"] is not None else "the spine"
+                out.append(f"tunnel in {name(e['part'])}: left: {e['reason'].format(spine=spine)}")
+        return out
+
+
 def _fix_spine_bases(vertices, faces, twin, sdf_values, areas, tree: M.PartGraph, guidance, opts, log,
-                     lines: list[str], records: dict[int, list[dict]]) -> M.PartGraph:
+                     report: _SpineBaseReport) -> M.PartGraph:
     """D-29 (see ``neuromesh.partition.spine_base``): move spine bases left in a soma/dendrite part to
-    their spine, then rebuild the part graph so the junctions are recut.  Fills ``lines`` (one per
-    tunnel looked at) and ``records`` (new part id -> what it took).  If the rebuilt graph does not
-    have exactly the expected tunnels fewer in soma/dendrite parts, the moves are undone."""
+    their spine, then rebuild the part graph so the junctions are recut.  Fills ``report``.  If the
+    rebuilt graph does not have exactly the expected tunnels fewer in soma/dendrite parts, or a face
+    away from the moved patches changed part, the moves are undone."""
     seed = guidance.seed_section if guidance is not None else None
     res = SB.fix_spine_bases(vertices, faces, twin, sdf_values, tree, seed_section=seed,
                              max_reach=opts.spine_base_max_reach, max_score=opts.spine_base_max_score)
     total = sum(res.tunnels.values())
     moved = sum(m.tunnels for m in res.moves)
     rule = (f"thickness score < {opts.spine_base_max_score:g}, reach <= {opts.spine_base_max_reach:g} "
-            "junction radii")
-    new = tree
+            f"junction radii, parent at least {SB.MIN_THICKNESS_RATIO:g} times as thick as the spine")
+    new, why = tree, None
     if res.moves:
         kinds = None
         if guidance is not None:
@@ -618,66 +640,61 @@ def _fix_spine_bases(vertices, faces, twin, sdf_values, areas, tree: M.PartGraph
                                      rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
                                      seed_section=seed, section_kinds=kinds)
         except RuntimeError as exc:
-            new, why = tree, f"rebuilding the parts failed ({exc})"
+            why = f"rebuilding the parts failed ({exc})"
         else:
-            why = _spine_base_check(faces, tree, new, res, moved)
+            new, kept = _keep_part_ids(new, tree, res.labels)
+            why = _spine_base_check(faces, tree, new, res, moved, kept)
         if why:
-            log["spine_base_fix"] = f"undone: {why}; {total} tunnel(s) in soma/dendrite parts left ({rule})"
-            lines += [f"would move: part {m.part} -> spine part {m.spine}, {len(m.faces)} faces" for m in res.moves]
-            return tree
-        new = _keep_part_ids(new, tree, res.labels)
-        if tree.small_spine_faces is not None:
-            new.small_spine_faces = new.small_spine_faces | tree.small_spine_faces
+            new = tree
+    old_id = (lambda fs: int(np.bincount(new.labels[fs]).argmax()))
+    if why:
+        log["spine_base_fix"] = f"undone: {why}; moved 0 of {total} tunnel(s) ({rule})"
+        moves = []
     else:
-        moved = 0
-    log["spine_base_fix"] = f"moved {moved} of {total} tunnel(s) in soma/dendrite parts into spines ({rule})"
-
-    def new_id(old_faces: np.ndarray) -> int:
-        return int(np.bincount(new.labels[old_faces]).argmax())
-
-    def name(pid: int) -> str:
-        sec = guidance.section_name(new.sections[pid]) if guidance is not None and new.sections else None
-        return f"part {pid} ({new.kinds[pid]}{', ' + sec if sec else ''})"
-
-    after = res.labels if new is not tree else tree.labels
-    pid_of = {p: new_id(np.flatnonzero((after == p))) for p in res.tunnels}
-    for m in res.moves:
-        sid, pid = new_id(m.faces), pid_of[m.part]
+        log["spine_base_fix"] = f"moved {moved} of {total} tunnel(s) in soma/dendrite parts into spines ({rule})"
+        moves = res.moves
+    if moves and tree.small_spine_faces is not None:
+        new.small_spine_faces = new.small_spine_faces | tree.small_spine_faces
+    after = res.labels if moves else tree.labels
+    pid_of = {p: old_id(np.flatnonzero(after == p)) for p in res.tunnels}
+    for m in moves:
+        sid, pid = old_id(m.faces), pid_of[m.part]
         for score, reach in m.steps:
-            lines.append(f"tunnel in {name(pid)}: moved into spine {name(sid)}: thickness score {score:.2f}, "
-                         f"reach {reach:.1f} junction radii")
-        records.setdefault(sid, []).append({"from_part": pid, "faces": int(len(m.faces)), "tunnels": m.tunnels,
-                                            "thickness_scores": [round(s, 3) for s, _ in m.steps],
-                                            "reach_junction_radii": [round(r, 2) for _, r in m.steps]})
-    for p, g in res.tunnels.items():
-        left = g - sum(m.tunnels for m in res.moves if m.part == p)
-        tries = sorted((a for a in res.attempts if a.part == p), key=lambda a: a.order)
-        for k in range(left):
-            if k < len(tries) and tries[k].order < 2:
-                a = tries[k]
-                why = a.reason.format(spine=f"spine {name(new_id(np.flatnonzero(tree.labels == a.spine)))}")
-            else:
-                why = (f"no spine's patch within {opts.spine_base_max_reach:g} junction radii removes it")
-            lines.append(f"tunnel in {name(pid_of[p])}: left: {why}")
+            report.entries.append({"part": pid, "spine": sid, "score": score, "reach": reach})
+        report.records.setdefault(sid, []).append({
+            "from_part": pid, "faces": int(len(m.faces)), "tunnels": m.tunnels,
+            "thickness_scores": [round(s, 3) for s, _ in m.steps],
+            "reach_junction_radii": [round(r, 2) for _, r in m.steps]})
+    if moves:
+        verts = np.unique(faces[np.concatenate([m.faces for m in moves])])
+        report.edge_junctions = {i for i, j in enumerate(new.junctions) if np.isin(j.vertices, verts).any()}
+    for p in res.tunnels:
+        if why:
+            reasons = [SB.Attempt(p, -1, f"the moves were undone ({why})", 1)] * res.tunnels[p]
+        else:
+            reasons = res.reasons.get(p, [])
+        for a in reasons:
+            sid = old_id(np.flatnonzero(tree.labels == a.spine)) if a.spine >= 0 else None
+            report.entries.append({"part": pid_of[p], "spine": sid, "reason": a.reason})
     return new
 
 
-def _keep_part_ids(new: M.PartGraph, old: M.PartGraph, labels: np.ndarray) -> M.PartGraph:
+def _keep_part_ids(new: M.PartGraph, old: M.PartGraph, labels: np.ndarray) -> tuple[M.PartGraph, bool]:
     """Give the rebuilt graph's parts their ids from before the rebuild (``labels``: old id per face),
     when every part maps to one old part of the same kind and the attachment tree keeps parents
     numbered before children; otherwise keep the rebuild's numbering."""
     n = len(new.kinds)
     if n != len(old.kinds):
-        return new
+        return new, False
     perm = np.array([np.bincount(labels[new.labels == i], minlength=n).argmax() for i in range(n)])
     if len(set(perm.tolist())) != n or any(new.kinds[i] != old.kinds[perm[i]] for i in range(n)):
-        return new
+        return new, False
     parent = [-1] * n
     for i in range(n):
         if new.parent[i] >= 0:
             parent[perm[i]] = int(perm[new.parent[i]])
             if parent[perm[i]] >= perm[i]:
-                return new
+                return new, False
     inv = np.argsort(perm)
     att = [M.JunctionSpec(int(perm[j.parent]), int(perm[j.child]), j.kind, j.vertices) for j in new.junctions]
     att = (sorted([j for j in att if j.kind == M.ATTACHMENT], key=lambda j: j.child)
@@ -686,10 +703,11 @@ def _keep_part_ids(new: M.PartGraph, old: M.PartGraph, labels: np.ndarray) -> M.
                        new.face_count[inv], new.spine_sdf_threshold, new.report,
                        small_spine_faces=new.small_spine_faces,
                        sections=None if new.sections is None else [new.sections[i] for i in inv],
-                       attachment_rule=new.attachment_rule)
+                       attachment_rule=new.attachment_rule), True
 
 
-def _spine_base_check(faces, old: M.PartGraph, new: M.PartGraph, res: SB.SpineBaseResult, moved: int) -> str | None:
+def _spine_base_check(faces, old: M.PartGraph, new: M.PartGraph, res: SB.SpineBaseResult, moved: int,
+                      kept_ids: bool) -> str | None:
     """Why the rebuilt graph is not what the moves should give (None: it is)."""
     for m in res.moves:
         if np.mean([new.kinds[x] == M.SPINE for x in new.labels[m.faces]]) < 0.9:
@@ -698,6 +716,14 @@ def _spine_base_check(faces, old: M.PartGraph, new: M.PartGraph, res: SB.SpineBa
     after = sum(M.patch_genus(faces[new.labels == p]) for p in range(len(new.kinds)) if new.kinds[p] != M.SPINE)
     if after != before - moved:
         return f"soma/dendrite parts went from {before} to {after} tunnel(s), not {before - moved}"
+    if kept_ids:
+        # faces away from the moved patches (beyond the faces sharing a point with them) keep their part
+        near = SB._vertex_neighbours(faces, np.concatenate([m.faces for m in res.moves]))
+        away = np.ones(len(faces), dtype=bool)
+        away[near] = False
+        changed = int((new.labels[away] != res.labels[away]).sum())
+        if changed:
+            return f"{changed} face(s) away from the moved patches changed part"
     return None
 
 
@@ -739,9 +765,9 @@ def _warning_text(w: dict) -> str:
 
 
 def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions,
-                edge_pairs: set[frozenset] = frozenset()) -> list[Junction]:
-    """Cut and cap every junction.  ``edge_pairs``: part pairs whose junctions keep their edge boundary
-    (D-29: a plane there could hand the spine base and its tunnel back to the parent)."""
+                edge_junctions: set[int] = frozenset()) -> list[Junction]:
+    """Cut and cap every junction.  ``edge_junctions``: junctions (by index) that keep their edge boundary
+    (D-29: the loops a moved spine base touches; a plane there could hand the base back to the parent)."""
     from .plane import PlaneCutRejected, plane_cut
 
     specs = tree.junctions
@@ -756,7 +782,7 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions,
         for jid, spec in enumerate(specs):
             # Earlier cuts never move this loop: a cut touching another part's
             # vertices, or another loop of its own pair, is rejected.
-            if frozenset((spec.parent, spec.child)) in edge_pairs:
+            if jid in edge_junctions:
                 reasons[jid] = "D-29: the spine took its base from this parent; the cut keeps that boundary"
                 continue
             try:

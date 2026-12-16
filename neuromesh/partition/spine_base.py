@@ -34,6 +34,7 @@ from .merge import SPINE, PartGraph, _loop_area
 
 DEFAULT_MAX_REACH = 4.0  # junction radii
 DEFAULT_MAX_SCORE = 0.5  # 0 = as thin as the spine, 1 = as thick as the parent (log scale)
+MIN_THICKNESS_RATIO = 2.0  # the parent's median SDF must be at least this many times the spine's
 
 
 @dataclass
@@ -54,7 +55,8 @@ class Attempt:
     part: int
     spine: int
     reason: str  # "{spine}" stands for the spine part, filled in by the caller
-    order: int  # sorts the reasons: a measured thick patch first, then the rest
+    order: int  # sorts the reasons: a measured patch first, then the rest
+    patch: np.ndarray | None = None  # local faces of the patch it measured (None: no tunnel in reach)
 
 
 @dataclass
@@ -63,6 +65,7 @@ class SpineBaseResult:
     moves: list[Move] = field(default_factory=list)
     attempts: list[Attempt] = field(default_factory=list)
     tunnels: dict[int, int] = field(default_factory=dict)  # part -> genus before
+    reasons: dict[int, list[Attempt]] = field(default_factory=dict)  # part -> why each left tunnel stayed
 
 
 class _Patch:
@@ -152,11 +155,12 @@ def fix_spine_bases(vertices: np.ndarray, faces: np.ndarray, twin: np.ndarray, s
         for p, q in ((s.parent, s.child), (s.child, s.parent)):
             if kinds[p] != SPINE and kinds[q] == SPINE:
                 loops_of.setdefault((p, q), []).append(s.vertices)
+    spine_faces = {q: np.flatnonzero(tree.labels == q) for _, q in loops_of}
+    med_spine = {q: float(np.median(sdf[fs])) for q, fs in spine_faces.items()}
+    spine_secs = {q: (set() if locked is None else set(np.unique(locked[fs]).tolist()) - {-1})
+                  for q, fs in spine_faces.items()}
     for part in range(n_parts):
         if kinds[part] == SPINE:
-            continue
-        spines = sorted(q for p, q in loops_of if p == part)
-        if not spines:
             continue
         pf = np.flatnonzero(labels == part)
         geo = _Patch(faces[pf])
@@ -165,7 +169,12 @@ def fix_spine_bases(vertices: np.ndarray, faces: np.ndarray, twin: np.ndarray, s
         if genus == 0:
             continue
         out.tunnels[part] = genus
+        spines = sorted(q for p, q in loops_of if p == part)
+        if not spines:
+            out.reasons[part] = [Attempt(part, -1, "no spine attached to this part", 2)] * genus
+            continue
         med_part = float(np.median(sdf[pf]))
+        attempts: list[Attempt] = []
         # face graph of the part, weighted by the distance between face centres
         a, b = pf[geo.h1 // 3], pf[geo.h2 // 3]
         w = np.linalg.norm(centres[a] - centres[b], axis=1)
@@ -173,20 +182,47 @@ def fix_spine_bases(vertices: np.ndarray, faces: np.ndarray, twin: np.ndarray, s
         graph = sp.csr_matrix((np.r_[w, w], (np.r_[la, lb], np.r_[lb, la])), shape=(len(pf),) * 2)
         across = labels[twin[(3 * pf[:, None] + np.arange(3)).reshape(-1)] // 3].reshape(-1, 3)
         for spine in spines:
+            if med_part < MIN_THICKNESS_RATIO * med_spine[spine]:
+                attempts.append(Attempt(part, spine, f"{{spine}} and the parent are too alike in thickness (the "
+                                                     f"parent's median is {med_part / med_spine[spine]:.2f} times "
+                                                     f"the spine's, under {MIN_THICKNESS_RATIO:g})", 1))
+                continue
             for loop in loops_of[(part, spine)]:
                 if genus == 0:
                     break
                 move, attempt = _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part,
-                                      vertices, loop, locked, max_reach, max_score, across)
+                                      med_spine[spine], spine_secs[spine], vertices, loop, locked, max_reach,
+                                      max_score, across)
                 if attempt is not None:
-                    out.attempts.append(attempt)
+                    attempts.append(attempt)
                 if move is None:
                     continue
                 keep[np.searchsorted(pf, move.faces)] = False
                 labels[move.faces] = spine
                 genus -= move.tunnels
                 out.moves.append(move)
+        out.attempts += attempts
+        if genus:
+            out.reasons[part] = _reasons(attempts, keep, genus, geo, max_reach)
     out.labels = labels
+    return out
+
+
+def _reasons(attempts: list[Attempt], keep: np.ndarray, genus: int, geo: _Patch, max_reach: float) -> list[Attempt]:
+    """One reason per tunnel left in a part.  An attempt that measured a patch speaks for the tunnel that
+    patch would remove, if that tunnel is still there after the moves (its patch still lowers the count);
+    the other tunnels had no patch within reach."""
+    out = []
+    for a in sorted(attempts, key=lambda a: a.order):
+        if len(out) == genus:
+            break
+        if a.patch is not None and geo.count(keep & ~a.patch)[0] < genus:
+            out.append(a)
+        elif a.patch is None and a.order < 2:
+            out.append(a)  # a reason that holds for every tunnel near that spine (thickness too alike)
+    part = attempts[0].part if attempts else -1
+    while len(out) < genus:
+        out.append(Attempt(part, -1, f"no spine's patch within {max_reach:g} junction radii removes it", 2))
     return out
 
 
@@ -219,21 +255,21 @@ def _settle(patch: np.ndarray, keep: np.ndarray, geo: _Patch, across: np.ndarray
     return patch & keep
 
 
-def _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part, vertices, loop, locked,
-          max_reach, max_score, across) -> tuple[Move | None, Attempt | None]:
+def _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part, med_spine, spine_secs, vertices,
+          loop, locked, max_reach, max_score, across) -> tuple[Move | None, Attempt | None]:
     """Grow a patch over ``part`` from one junction loop of ``spine``: what moves, and why it stopped."""
     radius = math.sqrt(_loop_area(vertices, loop) / math.pi)
     seeds = np.flatnonzero(np.isin(faces[pf], loop).any(axis=1) & keep)
     if radius <= 0 or len(seeds) == 0:
         return None, None  # a degenerate loop, or one already inside an earlier patch
     limit = max_reach * radius
-    sub = np.flatnonzero(keep)
-    d_sub = dijkstra(graph[sub][:, sub], indices=np.searchsorted(sub, seeds), min_only=True, limit=limit)
-    dist = np.full(len(pf), np.inf)
-    dist[sub] = d_sub
-    reach_idx = np.flatnonzero(np.isfinite(dist))
-    ts = np.unique(dist[reach_idx])
-    med_spine = float(np.median(sdf[labels == spine]))
+    if keep.all():
+        dist = dijkstra(graph, indices=seeds, min_only=True, limit=limit)
+    else:
+        sub = np.flatnonzero(keep)
+        dist = np.full(len(pf), np.inf)
+        dist[sub] = dijkstra(graph[sub][:, sub], indices=np.searchsorted(sub, seeds), min_only=True, limit=limit)
+    ts = np.unique(dist[np.isfinite(dist)])
     moved = np.zeros(len(pf), dtype=bool)
     steps: list[tuple[float, float]] = []
     attempt = None
@@ -253,11 +289,9 @@ def _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part
         return geo.main_piece(keep & ~patch)
 
     g_cur = genus
-    while g_cur > 0:
-        g_max, _ = geo.count(rest(ts[-1]))
-        if g_max >= g_cur:
-            attempt = Attempt(part, spine, f"no spine's patch within {max_reach:g} junction radii removes it", 2)
-            break
+    while g_cur > 0 and len(ts):
+        if geo.count(rest(ts[-1]))[0] >= g_cur:
+            break  # no tunnel within reach of this loop
         lo, hi = 0, len(ts) - 1  # smallest threshold whose patch removes a tunnel (genus never grows as it grows)
         while lo < hi:
             mid = (lo + hi) // 2
@@ -265,29 +299,42 @@ def _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part
                 hi = mid
             else:
                 lo = mid + 1
-        k = lo
+        k, k_fail = lo, lo - 1
         while k < len(ts):  # as it will be cut, the patch must still remove the tunnel
             g, _ = geo.count(rest(ts[k], True))
             if g < g_cur:
                 break
+            k_fail = k
             k = min(len(ts), max(k + 1, int(np.searchsorted(ts, ts[k] * 1.08))))
         if k >= len(ts):
-            attempt = Attempt(part, spine, f"no spine's patch within {max_reach:g} junction radii removes it", 2)
             break
+        if g < g_cur - 1:  # one step took several tunnels: back off to take one at a time
+            a, b = k_fail, k
+            while b - a > 1:
+                mid = (a + b) // 2
+                gm = geo.count(rest(ts[mid], True))[0]
+                if gm < g_cur:
+                    b, g = mid, gm
+                else:
+                    a = mid
+            k = b
         t = float(ts[k])
         patch = ~rest(t, True) & keep
         added = patch & ~moved
-        score = _log_score(float(np.median(sdf[pf[added]])), med_spine, med_part)
         reach = t / radius
+        if g < g_cur - 1:
+            attempt = Attempt(part, spine, f"the patch of {{spine}} takes {g_cur - g} tunnels at once (reach "
+                                           f"{reach:.1f} junction radii), so neither is judged on its own", 1, patch)
+            break
+        score = _log_score(float(np.median(sdf[pf[added]])), med_spine, med_part)
         if score >= max_score:
             attempt = Attempt(part, spine, f"the patch of {{spine}} is too thick (thickness score {score:.2f}, "
-                                           f"reach {reach:.1f} junction radii)", 0)
+                                           f"reach {reach:.1f} junction radii)", 0, patch)
             break
         if locked is not None:
-            secs = np.unique(locked[pf[added]])
-            own = np.unique(locked[labels == spine])
-            if np.setdiff1d(secs[secs >= 0], own[own >= 0]).size:
-                attempt = Attempt(part, spine, "the patch of {spine} holds points of another section", 1)
+            secs = set(np.unique(locked[pf[added]]).tolist()) - {-1}
+            if secs - spine_secs:
+                attempt = Attempt(part, spine, "the patch of {spine} holds points of another section", 1, patch)
                 break
         steps.append((score, reach))
         moved = patch
@@ -297,7 +344,7 @@ def _grow(part, spine, pf, keep, genus, geo, graph, faces, labels, sdf, med_part
     touched = np.unique(labels[_vertex_neighbours(faces, pf[moved])])
     others = np.setdiff1d(touched, [part, spine])
     if others.size:
-        return None, Attempt(part, spine, "the patch of {spine} would touch another part", 1)
+        return None, Attempt(part, spine, "the patch of {spine} would touch another part", 1, moved)
     return Move(part, spine, pf[moved], genus - g_cur, steps), attempt
 
 
