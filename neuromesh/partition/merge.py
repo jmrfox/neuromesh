@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .neck import DEFAULT_SPINE_NECK_RATIO
+from .neck import DEFAULT_SPINE_NECK_RATIO, base_height
 from .polygon import triangulate_loop
 from .topology import (
     NonSimpleLoopError,
@@ -54,10 +54,13 @@ DEFAULT_SPINE_MIN_AREA_FRACTION = 0.0002
 # the rule assumes no stubby spine touches the box.  Each merge logs its ratio (``opening``).
 DEFAULT_FOV_MARGIN = 0.01
 FOV_CAP_MIN_OPENING = 0.5
-# D-30: the base a spine gives back must lie on its parent: the median distance of its faces from the
-# parent's surface is at most this many base radii (base ring / 2 pi).  A plate on the soma is far
-# below it (TS58: about 0.3); a spine's tall foot (D-15), as high as it is wide, is far above it.
-NECK_MAX_LIFT = 0.5
+# D-30/D-33: only a flat base goes to the parent.  Its height is the median distance of its faces
+# from the plane fitted to its attachment loop, in base radii (base ring / 2 pi): a flat plate scores
+# about 0 however wide it is (plus the parent's own curvature under it).  The median ignores a bump
+# on the plate.  Scores: TS58 0.17; a cylindrical foot of radius 2 scores 0.11, 0.31, 0.44 and 0.54
+# at heights 0.3, 0.6, 0.9 and 1.2 (tests/test_neck.py), so feet from about a seventh as high as
+# they are wide stay with their spine.
+NECK_MAX_HEIGHT = 0.25
 LABEL_RULES = ("structure", "sdf")
 
 
@@ -948,9 +951,10 @@ class _Regularizer:
         (a plate on its parent, with any bump on it) to its parent.  The neck is searched up to
         the spine's labelled points (D-21) or its far end; only the piece beyond the neck that
         holds them stays spine.  Not moved, logged as ``neck_kept`` with the reason: a base that
-        stands up off its parent (``NECK_MAX_LIFT``: a foot, not a plate), a move that would add
-        a tunnel to the parent (D-9), a base that holds labelled points, or a piece beyond the
-        neck without the points that is big enough to be a spine of its own.  Each spine is
+        stands up off its parent (``NECK_MAX_HEIGHT``: a foot, not a plate), a move that would add
+        a tunnel to the parent's surface (D-9; a base whose tunnel the parent's count already
+        includes is not caught), points in more than one piece beyond the neck, or a piece
+        beyond the neck without the points that is big enough to be a spine of its own.  Each spine is
         looked at once; moves are logged as ``neck_moved``."""
         ratio = self.rule.spine_neck_ratio
         if not ratio or ratio <= 0 or self.vertices is None:
@@ -995,8 +999,10 @@ class _Regularizer:
             reason = None
             if not kept.any():
                 reason = "nothing beyond the neck holds the spine's points"
-            elif self.locked[moved].any():
-                reason = "the base holds labelled points"
+            elif len(keep_c) > 1 or self.locked[moved].any():
+                # the search stops before the nearest point, so every point lies beyond the cut;
+                # points in two pieces there (a second head) would split the spine in two
+                reason = "the spine's points lie in more than one piece beyond the neck"
             else:
                 for c in set(comp[beyond & ~kept].tolist()):
                     if self.face_areas[comp == c].sum() > big and (comp == c).sum() >= self.min_faces:
@@ -1004,12 +1010,9 @@ class _Regularizer:
                         break
             if reason is None:
                 psel = self.labels == target
-                from scipy.spatial import cKDTree
-
-                lift = float(np.median(cKDTree(self.vertices[np.unique(self.faces[psel])]).query(
-                    self.vertices[self.faces[moved]].mean(1))[0]))
-                info["lift"] = round(lift / (neck.base_ring / (2 * np.pi)), 3)
-                if info["lift"] > NECK_MAX_LIFT:
+                info["height"] = round(base_height(self.vertices, ls[k][2], self.faces[moved],
+                                                   neck.base_ring / (2 * np.pi)), 3)
+                if info["height"] > NECK_MAX_HEIGHT:
                     reason = "the base stands up off its parent (a foot, not a plate)"
                 elif patch_genus(self.faces[psel | moved]) > patch_genus(self.faces[psel]):
                     reason = "the base would add a tunnel to its parent"

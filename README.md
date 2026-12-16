@@ -135,14 +135,19 @@ spine's base reads as thick as the soma:
   joins the parent, bump included: the boundary moves to the base end of the neck (the first ring, walking out,
   within 1.5 times the neck ring). The spine keeps the piece beyond the neck that holds its points or far end. No
   new part is made. Logged as `neck_moved` (under `neck_moves`, with the spine, `ratio`, `share_moved` of its
-  surface, `lift` and location), and the spine's `parts.json` record gets `"neck_moved": {"ratio", "share_moved"}`.
-  The base stays in the spine, logged as `neck_kept` with the reason, when it stands up off its parent (its
-  faces' median distance from the parent's surface, `lift`, is more than half the base ring's radius: a foot, not
-  a plate), when moving it would add a tunnel to the parent (D-9), when it holds labelled points, or when a piece
-  beyond the neck without the spine's points is big enough to be a spine itself. On
-  `cell_wrapped_simplified_1cc.obj` it changes only spine TS58 (ratio 0.07). The next closest spines measure 0.45
-  and 0.5. The rule runs after the D-15 joins and before D-16, so a trimmed spine is then judged by its new size.
-  It also runs again when D-29 (spine-base tunnels) rebuilds the parts, and it never moves a base that holds a tunnel.
+  surface, `height` and location), and the spine's `parts.json` record gets `"neck_moved": {"ratio", "share_moved"}`.
+  **Only a flat base moves (D-33).** Its `height` is the median distance of its faces from the plane fitted to the
+  loop where it meets its parent, in units of the base ring's radius. A flat plate scores about 0 however wide it
+  is, and the median ignores a bump on it. Above 0.25 the base is a foot, not a plate, and stays with its spine:
+  a cylindrical foot of radius 2 scores 0.11, 0.31, 0.44 and 0.54 at heights 0.3, 0.6, 0.9 and 1.2, so only the
+  first moves. TS58 scores 0.17.
+  The base also stays, logged as `neck_kept` with the reason, when moving it would raise the tunnel count of the
+  parent's surface (D-9; a tunnel the parent's count already includes is not caught), when the spine's points lie
+  in more than one piece beyond the neck, or when a piece beyond the neck without the spine's points is big
+  enough to be a spine itself. A labelled point on the base keeps the whole base, because the neck is only
+  searched for before the nearest point. On `cell_wrapped_simplified_1cc.obj` with points it changes only spine
+  TS58 (ratio 0.07); the next closest spines measure 0.45 and 0.5. The rule runs after the D-15 joins and before
+  D-16, so a trimmed spine is then judged by its new size.
 - **Spine size threshold (D-16).** A spine smaller than `--spine-min-area-fraction` of the surface (default
   0.0002 = 0.02%) joins the soma or dendrite it attaches to (its parent, as above). Each
   merge is logged as `spine_below_min_area` with its location. 0 turns this off.

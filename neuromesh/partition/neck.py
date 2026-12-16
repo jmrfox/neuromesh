@@ -102,3 +102,14 @@ def find_neck(vertices: np.ndarray, faces: np.ndarray, base: np.ndarray, ratio: 
         return None
     j = int(np.flatnonzero(rings[: k + 1] <= NECK_BAND * rings[k])[0])
     return Neck(d, float(levels[j]), r, float(rings[0]), float(rings[k]))
+
+
+def base_height(vertices: np.ndarray, loop: np.ndarray, faces: np.ndarray, radius: float) -> float:
+    """How high a base stands off its parent (D-33): the median distance of its face centres
+    from the plane fitted to its attachment ``loop`` (vertex ids), in units of ``radius``
+    (the base ring's radius).  A flat plate scores about 0 however wide it is."""
+    p = vertices[loop]
+    c = p.mean(0)
+    n = np.linalg.svd(p - c, full_matrices=False)[2][2]
+    h = np.abs((vertices[faces].mean(1) - c) @ n)
+    return float(np.median(h)) / radius

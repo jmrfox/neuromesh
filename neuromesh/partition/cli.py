@@ -163,6 +163,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.fov_margin >= 0:  # (also rejects nan)
         print(f"error: --fov-margin must be >= 0, got {args.fov_margin}", file=sys.stderr)
         return 2
+    if not 0 <= args.spine_neck_ratio < 1:  # (also rejects nan)
+        print(f"error: --spine-neck-ratio must be at least 0 (0 = off) and below 1, got {args.spine_neck_ratio}",
+              file=sys.stderr)
+        return 2
     fov_box = args.fov_box
     if fov_box is not None and fov_box != "auto":
         try:
