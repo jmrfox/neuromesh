@@ -16,7 +16,7 @@ PAGE = r"""<!doctype html>
  h1{font-size:15px;margin:0 0 4px} .sub{color:#59636e;font-size:12px;margin:0 0 10px}
  .brush{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0 10px}
  .brush button{padding:8px 6px;border:2px solid transparent;border-radius:6px;cursor:pointer;font-weight:600;color:#fff}
- .brush button.on{border-color:#1f2328;box-shadow:0 0 0 2px #fff inset}
+ .brush button:not(.on){opacity:.75} .brush button.on{border-color:#1f2328;box-shadow:0 0 0 2px #fff inset}
  .row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0} .row button,.row label{font-size:12px}
  button.plain{padding:5px 8px;border:1px solid #d1d9e0;background:#fff;border-radius:6px;cursor:pointer}
  #info{background:#fff;border:1px solid #d1d9e0;border-radius:6px;padding:8px;font-size:12px;min-height:72px;margin:8px 0}
@@ -30,8 +30,10 @@ PAGE = r"""<!doctype html>
 <div id="side">
  <h1>neuromesh viewer</h1>
  <p class="sub">__TITLE__</p>
- <div><b>1. Pick a label</b> (or press <kbd>1</kbd>–<kbd>4</kbd>), <b>2. click parts</b> to give them that label.</div>
+ <div>Drag to turn the cell, scroll to zoom: clicking a part only shows its details. To relabel, <b>1. pick a label</b>
+  (or press <kbd>1</kbd>–<kbd>4</kbd>), <b>2. click parts</b> to give them that label.</div>
  <div class="brush" id="brush"></div>
+ <div class="sub" id="brushState"></div>
  <div class="row">
   <label><input type="checkbox" id="hilite" checked> Highlight changed parts</label>
   <label id="holeLabelsRow" class="hidden"><input type="checkbox" id="holeLabels" checked> Hole names (T1, T2, …)</label>
@@ -76,7 +78,7 @@ const KEY = "neuromesh-labels:" + CFG.key;
 const LABELS = ["soma","dendrite","spine","unsure"];
 let labels = META.map(m => m.orig);
 try { const s = JSON.parse(localStorage.getItem(KEY)||"null"); if (s && s.length===N) labels = s; } catch(e) {}
-let brush = "spine", history = [], opacity = 1.0, sdfMode = false, focus = null;
+let brush = null, history = [], opacity = 1.0, sdfMode = false, focus = null;
 
 // log10 SDF per face, sent as one byte per face over [cmin, cmax]
 const FACELOG = META.map(m => {
@@ -213,14 +215,24 @@ function showInfo(i){
 
 // brush buttons and keys
 const bdiv=document.getElementById("brush");
+// D-35: no label is selected at first, so clicks on the cell never relabel; a button toggles its label on and off
+function setBrush(l){
+  brush = l;
+  [...bdiv.children].forEach((x,k)=>{ x.classList.toggle("on", LABELS[k]===brush); x.setAttribute("aria-pressed", LABELS[k]===brush); });
+  document.getElementById("brushState").innerHTML = brush
+    ? `Labelling: ${tag(brush)} (click a part to give it this label). Click the button again or press <kbd>Esc</kbd> to stop.`
+    : "Not labelling: clicking a part only shows its details. Click a label to start labelling; click it again to stop.";
+}
 LABELS.forEach((l,k)=>{ const b=document.createElement("button"); b.textContent=`${k+1} ${l}`; b.style.background=COLORS[l];
-  b.onclick=()=>{brush=l; [...bdiv.children].forEach(x=>x.classList.toggle("on",x===b));}; if(l===brush) b.classList.add("on"); bdiv.appendChild(b); });
+  b.onclick=()=>setBrush(brush===l ? null : l); bdiv.appendChild(b); });
+setBrush(null);
 document.addEventListener("keydown", e=>{
   if (e.target.tagName==="INPUT") return;
   const k="1234".indexOf(e.key); if(k>=0) bdiv.children[k].click();
+  if (e.key==="Escape") setBrush(null);
   if (e.key==="z"||e.key==="Z") document.getElementById("undo").click();
 });
-plotDiv.on("plotly_click", ev=>{ const p=ev.points&&ev.points[0]; if(!p||p.curveNumber>=N) return; setLabel(p.curveNumber, brush); showInfo(p.curveNumber); });
+plotDiv.on("plotly_click", ev=>{ const p=ev.points&&ev.points[0]; if(!p||p.curveNumber>=N) return; if(brush) setLabel(p.curveNumber, brush); showInfo(p.curveNumber); });
 plotDiv.on("plotly_hover", ev=>{ const p=ev.points&&ev.points[0]; if(p&&p.curveNumber<N) showInfo(p.curveNumber); });
 if (SDF) {
   document.getElementById("sdfMode").onclick=e=>{ sdfMode=!sdfMode; e.target.textContent = sdfMode?"Colour by label":"Colour by thickness (SDF)"; restyleAll(); };

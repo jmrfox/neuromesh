@@ -55,6 +55,9 @@ def test_viewer_from_synthetic_run(synthetic_partition, tmp_path):
     assert cfg["holes"] is None and not any(n.startswith("Holes") for n in layers)  # not asked
     assert "Junctions: attachments" in layers
     assert "synthetic &lt;neuron&gt;" in html  # the title is escaped
+    # D-35: no label is picked at first, so clicking the cell only moves the camera or shows details
+    assert "let brush = null," in html and 'let brush = "' not in html
+    assert "if(brush) setLabel(" in html and 'e.key==="Escape"' in html
 
 
 def test_viewer_points_layer(synthetic, synthetic_sdf, tmp_path):

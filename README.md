@@ -251,9 +251,11 @@ uv run neuromesh-view out/ --holes             # also find and mark holes inside
 What the page shows and lets you do:
 
 - **The cell in 3D**, each part coloured by its label: grey soma, blue dendrites, orange spines. Drag to turn it,
-  scroll to zoom.
+  scroll to zoom. When the page opens no label is picked, so clicking a part only shows its details and never
+  changes its label.
 - **Relabel parts.** Pick a label with the buttons or the keys 1 to 4 (the fourth, purple, is "unsure"), then click
-  parts to give them that label. Z undoes, "Reset all" goes back to the program's labels. Changed parts are drawn
+  parts to give them that label. Click the picked button again (or press its key again, or Esc) to stop labelling
+  and go back to only moving the camera; the line under the buttons says which label, if any, is picked. Z undoes, "Reset all" goes back to the program's labels. Changed parts are drawn
   brighter and listed under "Changed". Your labels stay in the browser if you close the tab; "Download labels"
   saves them as a JSON file to hand back, and "Load labels" reads such a file again.
 - **Details of a part** when you hover over it: its size, thickness, the part it hangs off and the parts hanging
