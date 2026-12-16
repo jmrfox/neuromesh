@@ -96,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mg.add_argument("--no-spine-base-fix", dest="spine_base_fix", action="store_false",
                     help="leave tunnels in soma/dendrite parts where they are (by default a tunnel next to a "
-                         "spine whose base was left in the soma or dendrite goes to that spine, D-29)")
+                         "spine whose base was left in the soma or dendrite goes to that spine, D-29)%(default).0s")
 
     pt = p.add_argument_group("point guidance (D-21)")
     pt.add_argument("--points", metavar="CSV",
