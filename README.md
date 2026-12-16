@@ -51,7 +51,7 @@ result.save("out/")
 | File | Contents |
 |---|---|
 | `parts/part_NNN_<label>.obj` | one closed, watertight mesh per part; part 0 is the soma |
-| `parts.json` | per part: id, label, `section` (with `--points`: the annotated section such as `"spine TS28"`, else null), file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `input_volume` |
+| `parts.json` | per part: id, label, `section` (with `--points`: the annotated section such as `"spine TS28"`, else null), file, surface face count, volume, area, mean SDF, its caps (junction, first face, face count); `neck_moved` on a spine whose base went to its parent (D-30); `input_volume` |
 | `junctions.json` | one record per cut (below) |
 | `segment.seg` | part id per input face (C++ `.seg` sidecar format); see below for faces a plane cut splits |
 | `points.json` | with `--points` only: one record per point, including its position in mesh units (see [Point guidance](#point-guidance-d-21)) |
@@ -125,6 +125,24 @@ spine's base reads as thick as the soma:
   becomes **one spine part** (`spine_chunks_merged` in the log, with location): a thick base chunk, a neck and a
   head segmented apart are joined. If a group as a whole is bigger or longer than the limits above, it is dendrite
   instead (e.g. a thin side branch reaching the field-of-view edge).
+- **A spine starts at its neck (D-30, on by default).** D-15 joins a spine's thick base to its neck and head. When
+  that base is really a wide, flat plate lying on the soma or dendrite (a sheet of surface, sometimes with a bump),
+  the plate belongs to the parent. For each spine the partition walks out over its surface from where it meets
+  its parent and measures the ring round the spine at each walking distance. The **neck** is the shortest ring
+  between the base and the spine's points (with `--points`; otherwise its far end) beyond which the spine widens
+  to at least twice the neck, so a tapering tip is not a neck. When the neck ring is at most
+  `--spine-neck-ratio` of the base ring (default 0.25; 0 turns this off), everything on the base side of the neck
+  joins the parent, bump included: the boundary moves to the base end of the neck (the first ring, walking out,
+  within 1.5 times the neck ring). The spine keeps the piece beyond the neck that holds its points or far end. No
+  new part is made. Logged as `neck_moved` (under `neck_moves`, with the spine, `ratio`, `share_moved` of its
+  surface, `lift` and location), and the spine's `parts.json` record gets `"neck_moved": {"ratio", "share_moved"}`.
+  The base stays in the spine, logged as `neck_kept` with the reason, when it stands up off its parent (its
+  faces' median distance from the parent's surface, `lift`, is more than half the base ring's radius: a foot, not
+  a plate), when moving it would add a tunnel to the parent (D-9), when it holds labelled points, or when a piece
+  beyond the neck without the spine's points is big enough to be a spine itself. On
+  `cell_wrapped_simplified_1cc.obj` it changes only spine TS58 (ratio 0.07). The next closest spines measure 0.45
+  and 0.5. The rule runs after the D-15 joins and before D-16, so a trimmed spine is then judged by its new size.
+  It also runs again when D-29 (spine-base tunnels) rebuilds the parts, and it never moves a base that holds a tunnel.
 - **Spine size threshold (D-16).** A spine smaller than `--spine-min-area-fraction` of the surface (default
   0.0002 = 0.02%) joins the soma or dendrite it attaches to (its parent, as above). Each
   merge is logged as `spine_below_min_area` with its location. 0 turns this off.
@@ -164,7 +182,7 @@ spine's base reads as thick as the soma:
   back. The log has `tunnels_to_spines` with one line per tunnel in a soma/dendrite part (moved: how many faces,
   into which spine or new spine; left: why). A spine that took patches has `tunnels_from` in `parts.json`.
 - The check `spines_separate` fails if any junction (attachment or contact) joins two spine parts, and
-  `no_tunnel_moved` fails if the D-16 or D-20 merges raised the genus of a soma or dendrite part's surface. It compares
+  `no_tunnel_moved` fails if the D-16, D-20 or D-30 moves raised the genus of a soma or dendrite part's surface. It compares
   each part before and after the merges, rather than requiring genus 0, because the dendrite parts can already
   hold tunnels: on `cell_wrapped_simplified_1cc.obj` they carry 15 in six parts (genus 1, 1, 2, 3, 3 and 5; the soma has none),
   mostly thin and at spine feet. That is spine tissue left inside dendrites, reported as a `tunnel_in_non_spine`

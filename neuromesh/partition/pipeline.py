@@ -58,6 +58,7 @@ class PartitionOptions:
     label_rule: str = "structure"  # D-15 ("structure") or PR #1's thinness rule ("sdf")
     fov_box: str | tuple | None = None  # D-20: "auto" (mesh bounding box) or (x0, y0, z0, x1, y1, z1); None = off
     fov_margin: float = M.DEFAULT_FOV_MARGIN  # of the box's largest side
+    spine_neck_ratio: float = M.DEFAULT_SPINE_NECK_RATIO  # D-30: a spine starts at its neck; 0 = off
     soma_rule: str = "thick_area"  # or "faces" (C++: largest segment by face count)
     merge_dents: bool = True  # a leaf with non-positive closed volume (flat/concave patch) joins its neighbour
     leaf_stub_into_soma: bool = False  # C++ merges small thick leaves into the soma (D-10: keep them)
@@ -96,6 +97,7 @@ class PartitionOptions:
             label_rule=self.label_rule,
             fov_box=self.fov_box,
             fov_margin=self.fov_margin,
+            spine_neck_ratio=self.spine_neck_ratio,
         )
 
 
@@ -114,6 +116,7 @@ class Part:
     has_points: bool | None = None
     face_sdf: np.ndarray | None = None  # SDF of each surface face (mesh.faces[:surface_faces]), for the viewer
     tunnels_from: list[dict] | None = None  # D-34: patches with a tunnel this spine took from a soma/dendrite part
+    neck_moved: dict | None = None  # D-30: {ratio, share_moved} when this spine's base went to its parent
 
     @property
     def filename(self) -> str:
@@ -191,6 +194,8 @@ class PartitionResult:
             }
             if p.tunnels_from:
                 rec["tunnels_from"] = p.tunnels_from
+            if p.neck_moved:
+                rec["neck_moved"] = p.neck_moved
             records.append(rec)
         (out / "parts.json").write_text(
             json.dumps({"input_volume": float(self.input_volume), "parts": records}, indent=2)
@@ -351,9 +356,9 @@ def partition_mesh(
         too_long_for_spine=reg.too_long_for_spine,
     )
     for case in reg.cases:
-        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
-        log.setdefault(key, []).append(case)
+        log.setdefault(_case_key(case), []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    _neck_count(log, opts)
     guidance = None
     if points is not None:
         done()
@@ -377,6 +382,13 @@ def partition_mesh(
     done()
 
     done = stage("assemble")
+    necks = {}
+    for c in log.get("neck_moves", []):
+        for i in c["parts"]:
+            if tree.kinds[i] == M.SPINE:
+                c["spine"] = i
+                if c["kind"] == "neck_moved":
+                    necks[i] = {"ratio": c["ratio"], "share_moved": c["share_moved"]}
     parts = []
     built = assemble_parts(state, junctions, len(tree.kinds))
     face_sdf = sdf_values[state.origin]
@@ -399,12 +411,16 @@ def partition_mesh(
             section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
             has_points=(tree.sections[i] >= 0) if guidance is not None and tree.sections else None,
             tunnels_from=moved_tunnels.records.get(i),
+            neck_moved=necks.get(i),
         ))
     for k, i in enumerate(sorted(moved_tunnels.new_parts), start=1):
         parts[i].section = f"{TN.HOLE_PREFIX}{k}"  # D-34: a new spine made from a tunnel
         parts[i].has_points = False if guidance is not None else None
     if guidance is not None:
         _name_spines_without_points(parts, log)
+    for c in log.get("neck_moves", []):  # D-30: name the spine (its final name, NP ones included)
+        if "spine" in c:
+            c["spine"] = parts[c["spine"]].section or f"part {c['spine']}"
     empty_in_seg: list[int] = []
     face_parts = _labels_on_input(state, len(faces), empty_in_seg)
     if empty_in_seg:
@@ -488,12 +504,12 @@ def _guide(vertices, faces, twin, sdf_values, areas, shape_tree: M.PartGraph, po
     for i in out.tolist():
         outliers.setdefault(points.sections[i], []).append(round(float(g.snap.distance[i]), 1))
     log["point_outliers_by_section"] = outliers
-    for key in ("spine_merges", "handle_cases"):
+    for key in ("spine_merges", "handle_cases", "neck_moves"):
         log.pop(key, None)
     for case in reg.cases:
-        key = "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
-        log.setdefault(key, []).append(case)
+        log.setdefault(_case_key(case), []).append(case)
     log["spine_merge_counts"] = dict(_count(c["kind"] for c in log.get("spine_merges", [])))
+    _neck_count(log, opts)
     sec_parts: dict[str, list[int]] = {}
     for i, s in enumerate(tree.sections):
         if s >= 0:
@@ -737,8 +753,9 @@ def _tunnel_check(faces, old: M.PartGraph, new: M.PartGraph, labels: np.ndarray,
 
 def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
     """Tunnels occur only in spines: a soma/dendrite part must not gain genus from the
-    spines D-16 (small) and D-20 (field-of-view caps) merged into it.  Compares the genus of each such part's surface patch
-    with and without the merged-in faces.  (The input's own tunnels stay where they are:
+    spines D-16 (small) and D-20 (field-of-view caps) merged into it, or from the spine
+    bases D-30 gave it.  Compares the genus of each such part's surface patch with and
+    without the merged-in faces.  (The input's own tunnels stay where they are:
     on real meshes the soma and dendrite patches already have genus > 0.)"""
     mask = tree.small_spine_faces
     out = []
@@ -751,7 +768,8 @@ def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
         g_all = M.patch_genus(faces[sel])
         g_own = M.patch_genus(faces[sel & ~mask])
         if g_all > g_own:
-            out.append(f"D-16/D-20 part {p} ({tree.kinds[p]}): merged spines added {g_all - g_own} tunnel(s)")
+            out.append(f"D-16/D-20/D-30 part {p} ({tree.kinds[p]}): merged spines or spine bases added "
+                       f"{g_all - g_own} tunnel(s)")
     return out
 
 
@@ -766,6 +784,23 @@ def _spine_rule_text(opts: PartitionOptions, reg) -> str:
                 f"every other connected group of parts = one spine{small}")
     return (f"median SDF < p{opts.spine_sdf_percentile:g} of part medians, area <= "
             f"{opts.spine_max_area_fraction:g} of the surface, >= {opts.min_spine_faces} faces{length}{small}")
+
+
+def _case_key(case: dict) -> str:
+    if case["kind"].startswith("neck_"):
+        return "neck_moves"
+    return "spine_merges" if case["kind"].startswith(("spine_", "fov_cap_")) else "handle_cases"
+
+
+def _neck_count(log: dict, opts: PartitionOptions) -> None:
+    """D-30 summary line: how many spines had their base moved out to the neck."""
+    if not opts.spine_neck_ratio or opts.spine_neck_ratio <= 0:
+        log["neck_rule"] = "off"
+        return
+    cs = log.get("neck_moves", [])
+    log["neck_rule"] = (f"neck ring <= {opts.spine_neck_ratio:g} of the base ring: "
+                        f"{sum(c['kind'] == 'neck_moved' for c in cs)} moved, "
+                        f"{sum(c['kind'] == 'neck_kept' for c in cs)} kept")
 
 
 def _warning_text(w: dict) -> str:

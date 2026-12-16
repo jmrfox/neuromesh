@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .neck import DEFAULT_SPINE_NECK_RATIO
 from .polygon import triangulate_loop
 from .topology import (
     NonSimpleLoopError,
@@ -53,6 +54,10 @@ DEFAULT_SPINE_MIN_AREA_FRACTION = 0.0002
 # the rule assumes no stubby spine touches the box.  Each merge logs its ratio (``opening``).
 DEFAULT_FOV_MARGIN = 0.01
 FOV_CAP_MIN_OPENING = 0.5
+# D-30: the base a spine gives back must lie on its parent: the median distance of its faces from the
+# parent's surface is at most this many base radii (base ring / 2 pi).  A plate on the soma is far
+# below it (TS58: about 0.3); a spine's tall foot (D-15), as high as it is wide, is far above it.
+NECK_MAX_LIFT = 0.5
 LABEL_RULES = ("structure", "sdf")
 
 
@@ -393,7 +398,8 @@ class _Regularizer:
         self.merge_dents = merge_dents and vertices is not None
         self.spine_threshold = 0.0
         self._reported: set = set()
-        self.small_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces D-16/D-20 moved into a parent
+        self.small_spine_faces = np.zeros(len(self.labels), dtype=bool)  # faces D-16/D-20/D-30 moved into a parent
+        self.neck_done = np.zeros(len(self.labels), dtype=bool)  # D-30: faces of spines already looked at
         self.fov_box = None
         if rule.fov_box is not None and self.vertices is not None:
             self.fov_box = resolve_fov_box(self.vertices, rule.fov_box, rule.fov_margin)
@@ -936,6 +942,87 @@ class _Regularizer:
             did = True
         return did
 
+    def move_bases_to_necks(self, loops, kinds) -> bool:
+        """D-30 (``neuromesh.partition.neck``): a spine whose neck ring is at most
+        ``spine_neck_ratio`` of its base ring gives everything on the base side of the neck
+        (a plate on its parent, with any bump on it) to its parent.  The neck is searched up to
+        the spine's labelled points (D-21) or its far end; only the piece beyond the neck that
+        holds them stays spine.  Not moved, logged as ``neck_kept`` with the reason: a base that
+        stands up off its parent (``NECK_MAX_LIFT``: a foot, not a plate), a move that would add
+        a tunnel to the parent (D-9), a base that holds labelled points, or a piece beyond the
+        neck without the points that is big enough to be a spine of its own.  Each spine is
+        looked at once; moves are logged as ``neck_moved``."""
+        ratio = self.rule.spine_neck_ratio
+        if not ratio or ratio <= 0 or self.vertices is None:
+            return False
+        from .neck import find_neck
+
+        per_part: dict[int, list] = defaultdict(list)
+        for part, loop, nb in loops:
+            if kinds[part] == SPINE:
+                per_part[part].append((int(nb[0]), len(loop.halfedges), loop.vertices))
+        total = float(self.face_areas.sum())
+        big = self.rule.spine_min_area_fraction * total if self.rule.spine_min_area_fraction > 0 else 0.0
+        did = False
+        for part, ls in sorted(per_part.items()):
+            sel = self.labels == part
+            if self.neck_done[sel].any():
+                continue
+            self.neck_done[sel] = True
+            target, k = attachment_neighbour([(j, n, _loop_area(self.vertices, lv)) for j, n, lv in ls])
+            if kinds[target] == SPINE:
+                continue
+            fids = np.flatnonzero(sel)
+            seeds = fids[self.locked[fids]]
+            neck = find_neck(self.vertices, self.faces[fids], ls[k][2], ratio,
+                             target_vertices=self.faces[seeds].ravel() if len(seeds) else None)
+            if neck is None:
+                continue
+            # keep the pieces beyond the cut that hold the points (else the farthest vertex)
+            beyond = np.zeros(len(self.labels), dtype=bool)
+            beyond[fids[neck.depth[self.faces[fids]].min(1) >= neck.cut]] = True
+            _, comp = label_components(self.twin, beyond.astype(np.int64))
+            if len(seeds):
+                anchor = seeds
+            else:
+                fd = neck.depth[self.faces[fids]].max(1)
+                anchor = fids[[int(np.argmax(np.where(np.isfinite(fd), fd, -1)))]]
+            keep_c = set(comp[anchor[beyond[anchor]]].tolist())
+            kept = beyond & np.isin(comp, list(keep_c))
+            moved = sel & ~kept
+            share = round(float(self.face_areas[moved].sum() / self.face_areas[sel].sum()), 3)
+            info = dict(ratio=round(neck.ratio, 3), share_moved=share)
+            reason = None
+            if not kept.any():
+                reason = "nothing beyond the neck holds the spine's points"
+            elif self.locked[moved].any():
+                reason = "the base holds labelled points"
+            else:
+                for c in set(comp[beyond & ~kept].tolist()):
+                    if self.face_areas[comp == c].sum() > big and (comp == c).sum() >= self.min_faces:
+                        reason = "a piece beyond the neck is big enough to be a spine"
+                        break
+            if reason is None:
+                psel = self.labels == target
+                from scipy.spatial import cKDTree
+
+                lift = float(np.median(cKDTree(self.vertices[np.unique(self.faces[psel])]).query(
+                    self.vertices[self.faces[moved]].mean(1))[0]))
+                info["lift"] = round(lift / (neck.base_ring / (2 * np.pi)), 3)
+                if info["lift"] > NECK_MAX_LIFT:
+                    reason = "the base stands up off its parent (a foot, not a plate)"
+                elif patch_genus(self.faces[psel | moved]) > patch_genus(self.faces[psel]):
+                    reason = "the base would add a tunnel to its parent"
+            if reason is not None:
+                self._case("neck_kept", part, target, reason=reason, **info)
+                continue
+            self.labels[moved] = target
+            self.small_spine_faces[moved] = True
+            self.report.merges.append((int(part), int(target), "neck"))
+            self._case("neck_moved", part, target, **info)
+            did = True
+        return did
+
     def _keep_for_tunnel(self, part, sel, ls, kind, **extra) -> bool:
         """A spine with a tunnel stays a spine (D-9): more than one boundary loop, a
         handle spine, or a surface with genus > 0.  Logged once as ``kind`` with the reason."""
@@ -1060,6 +1147,8 @@ class _Regularizer:
             if self.fix_dendrite_handles(loops, kinds):
                 continue
             if self.fix_dendrite_cycles(kinds):
+                continue
+            if self.move_bases_to_necks(loops, kinds):
                 continue
             if self.merge_small_spines(loops, kinds):
                 continue
@@ -1240,6 +1329,7 @@ class KindRule:
     label_rule: str = "structure"  # D-15 rule, or "sdf": the thinness percentile rule of PR #1
     fov_box: str | np.ndarray | None = None  # D-20: None = off, "auto" = mesh bounding box, or (2, 3) corners
     fov_margin: float = DEFAULT_FOV_MARGIN  # of the box's largest side
+    spine_neck_ratio: float = DEFAULT_SPINE_NECK_RATIO  # D-30: a spine starts at its neck; 0 = off
 
 
 @dataclass

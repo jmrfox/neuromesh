@@ -85,6 +85,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "(a rim piece of a dendrite's flat cut end) joins its dendrite; auto = mesh bounding box")
     mg.add_argument("--fov-margin", type=float, default=M.DEFAULT_FOV_MARGIN,
                     help="how near the FOV box counts as reaching it, as a fraction of its largest side")
+    mg.add_argument("--spine-neck-ratio", type=float, default=M.DEFAULT_SPINE_NECK_RATIO,
+                    help="D-30: a spine starts at its neck. When the narrowest ring round a spine (before its "
+                    "head) is at most this fraction of the ring where it meets its parent, the wide base "
+                    "goes to the parent; 0 turns this off")
     mg.add_argument("--label-rule", choices=list(M.LABEL_RULES), default="structure",
                     help="structure: dendrites are big processes and the path to them, every other connected "
                     "group of parts is one spine (D-15); sdf: the thinness-percentile rule of PR #1")
@@ -142,7 +146,7 @@ def _partition(args, mesh, sdf, segments, fov_box, points):
         spine_max_length=args.spine_max_length or None,
         spine_min_area_fraction=args.spine_min_area_fraction, label_rule=args.label_rule,
         leaf_stub_into_soma=args.leaf_stub_into_soma,
-        fov_box=fov_box, fov_margin=args.fov_margin,
+        fov_box=fov_box, fov_margin=args.fov_margin, spine_neck_ratio=args.spine_neck_ratio,
         merge_dents=args.merge_dents,
         tunnels_to_spines=args.tunnels_to_spines,
         plane_band=args.plane_band, check_caps=args.check_caps,
