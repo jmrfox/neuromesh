@@ -16,6 +16,7 @@ from .checks import CheckReport, check_partition, signed_volume
 from .cut import Junction, MeshState, assemble_parts, count_cap_surface_hits, make_cap
 from .io import InputReport, validate_mesh, write_obj, write_seg
 from . import points as PT
+from . import tunnels as TN
 from .sdf import DEFAULT_CONE_ANGLE, DEFAULT_RAYS, compute_sdf, default_window
 from .segment import DEFAULT_CLUSTERS, DEFAULT_LAMBDA, segment_from_sdf
 from .topology import twin_halfedges
@@ -69,6 +70,8 @@ class PartitionOptions:
     point_beta: float = PT.DEFAULT_BETA  # random walker: crease weight
     point_gamma: float = PT.DEFAULT_GAMMA  # random walker: thickness-jump weight
     point_pixel_nm: float = PT.DEFAULT_PIXEL_NM  # mesh unit in nm, for reporting distances only
+    # D-34: every tunnel in a soma/dendrite part goes into a spine (an existing one, or a new "spine H<n>")
+    tunnels_to_spines: bool = True
 
     def merge_options(self) -> M.MergeOptions:
         return M.MergeOptions(
@@ -110,6 +113,7 @@ class Part:
     # D-28 (runs with points only): a part holds a used point; a spine without one is named "spine NP<n>"
     has_points: bool | None = None
     face_sdf: np.ndarray | None = None  # SDF of each surface face (mesh.faces[:surface_faces]), for the viewer
+    tunnels_from: list[dict] | None = None  # D-34: patches with a tunnel this spine took from a soma/dendrite part
 
     @property
     def filename(self) -> str:
@@ -132,6 +136,7 @@ class PartitionResult:
     mixed_part_warnings: list[dict] = field(default_factory=list)  # D-13, see neuromesh.partition.mixed
     tunnels_moved: list[str] = field(default_factory=list)  # D-16 merges that put a tunnel in a soma/dendrite part
     point_records: list[dict] | None = None  # D-21: one record per annotated point (points.json)
+    tunnel_lines: list[str] = field(default_factory=list)  # D-34: one line per tunnel in a soma/dendrite part
 
     def run_checks(self) -> CheckReport:
         self.checks = check_partition(
@@ -169,7 +174,7 @@ class PartitionResult:
         for p in self.parts:
             write_obj(out / "parts" / p.filename, p.mesh.vertices, p.mesh.faces,
                       header=f"neuromesh part {p.id} ({p.label})")
-            records.append({
+            rec = {
                 "id": p.id,
                 "label": p.label,
                 "faces": int(p.surface_faces),
@@ -183,7 +188,10 @@ class PartitionResult:
                     {"junction": int(j), "first_face": int(s), "face_count": int(k)}
                     for j, (s, k) in sorted(p.caps.items())
                 ],
-            })
+            }
+            if p.tunnels_from:
+                rec["tunnels_from"] = p.tunnels_from
+            records.append(rec)
         (out / "parts.json").write_text(
             json.dumps({"input_volume": float(self.input_volume), "parts": records}, indent=2)
         )
@@ -222,6 +230,8 @@ class PartitionResult:
             lines.append(f"option {k} {v}")
         for k, v in self.log.items():
             lines.append(f"{k} {v}")
+            if k == "tunnels_to_spines":
+                lines += [f"  {x}" for x in self.tunnel_lines]
         modes = [j.mode for j in self.junctions]
         lines.append(f"junctions {len(self.junctions)} plane {modes.count('plane')} edge {modes.count('edge')}")
         fb = [j for j in self.junctions if j.fallback_reason]
@@ -349,6 +359,11 @@ def partition_mesh(
         done()
         done = stage("points")
         tree, guidance = _guide(vertices, faces, twin, sdf_values, areas, tree, points, opts, log)
+    moved_tunnels = _TunnelReport()
+    if opts.tunnels_to_spines:
+        done()
+        done = stage("tunnels")
+        tree = _fix_tunnels(vertices, faces, twin, sdf_values, areas, tree, guidance, opts, log, moved_tunnels)
     tunnels_moved = _tunnels_moved(faces, tree)
     done()
 
@@ -358,7 +373,7 @@ def partition_mesh(
         used = np.flatnonzero(guidance.used)
         used = used[~np.isin(used, list(guidance.unresolved))]
         state.pins = (guidance.seed_position[used], tree.labels[guidance.seed_face[used]])
-    junctions = cut_and_cap(state, tree, opts)
+    junctions = cut_and_cap(state, tree, opts, edge_junctions=moved_tunnels.edge_junctions)
     done()
 
     done = stage("assemble")
@@ -383,7 +398,11 @@ def partition_mesh(
             face_sdf=face_sdf[sel].astype(np.float32),
             section=(guidance.section_name(tree.sections[i]) if guidance is not None and tree.sections else None),
             has_points=(tree.sections[i] >= 0) if guidance is not None and tree.sections else None,
+            tunnels_from=moved_tunnels.records.get(i),
         ))
+    for k, i in enumerate(sorted(moved_tunnels.new_parts), start=1):
+        parts[i].section = f"{TN.HOLE_PREFIX}{k}"  # D-34: a new spine made from a tunnel
+        parts[i].has_points = False if guidance is not None else None
     if guidance is not None:
         _name_spines_without_points(parts, log)
     empty_in_seg: list[int] = []
@@ -413,7 +432,8 @@ def partition_mesh(
         done()
     result = PartitionResult(parts, junctions, face_parts, sdf_values, segs, opts, report, input_volume,
                              log=log, timings=timings, mixed_part_warnings=mixed, tunnels_moved=tunnels_moved,
-                             point_records=point_records)
+                             point_records=point_records,
+                             tunnel_lines=moved_tunnels.lines(parts))
     done = stage("checks")
     result.run_checks()
     done()
@@ -494,7 +514,7 @@ def _name_spines_without_points(parts: list[Part], log: dict) -> None:
     ``spine NP<n>``, numbered by part id, so it is easy to tell from annotated spines."""
     k = 0
     for p in parts:
-        if p.label == M.SPINE and not p.has_points:
+        if p.label == M.SPINE and not p.has_points and not (p.section or "").startswith(TN.HOLE_PREFIX):
             k += 1
             p.section = f"{NO_POINTS_PREFIX}{k}"
     log["point_spines_without_points"] = (
@@ -574,6 +594,147 @@ def _point_records(state, parts, g: PT.Guidance, points, opts, log) -> list[dict
     return recs
 
 
+@dataclass
+class _TunnelReport:
+    """D-34 outcome, in the final part ids; the log lines are written once the parts have their names."""
+
+    entries: list[dict] = field(default_factory=list)  # one per tunnel: part, and target/faces/new or reason
+    records: dict[int, list[dict]] = field(default_factory=dict)  # spine part id -> what it took (parts.json)
+    new_parts: list[int] = field(default_factory=list)  # new spine parts made from a tunnel
+    edge_junctions: set[int] = field(default_factory=set)  # junctions (graph order) that keep their edge boundary
+
+    def lines(self, parts: list[Part]) -> list[str]:
+        def name(pid):
+            p = parts[pid]
+            return f"part {pid} ({p.label}{', ' + p.section if p.section else ''})"
+
+        out = []
+        for e in self.entries:
+            if "target" in e:
+                out.append(f"tunnel in {name(e['part'])}: moved {e['faces']} faces into "
+                           f"{'new ' if e['new'] else ''}spine {name(e['target'])}")
+            else:
+                out.append(f"tunnel in {name(e['part'])}: left: {e['reason']}")
+        return out
+
+
+def _fix_tunnels(vertices, faces, twin, sdf_values, areas, tree: M.PartGraph, guidance, opts, log,
+                 report: _TunnelReport) -> M.PartGraph:
+    """D-34 (see ``neuromesh.partition.tunnels``): move every tunnel in a soma/dendrite part into a
+    spine, then rebuild the part graph so the junctions are recut.  Fills ``report``.  A move is undone
+    if the rebuilt graph does not lose exactly its tunnel, the patch does not end up in a spine, or a
+    face away from the patch changes part: all moves are tried together first, and if that fails, one
+    at a time."""
+    seed = guidance.seed_section if guidance is not None else None
+    res = TN.move_tunnels(vertices, faces, twin, tree, seed_section=seed, min_faces=opts.min_faces)
+    total = sum(res.tunnels.values())
+    kinds = None
+    if guidance is not None:
+        kinds = [PT.section_kind(s) for s in guidance.names[: guidance.n_annotated]]
+
+    def attempt(moves):
+        labels = tree.labels.copy()
+        ids, n = {}, len(tree.kinds)
+        for m in moves:
+            if m.new:
+                ids[m.target] = n + len(ids)
+            labels[m.faces] = ids.get(m.target, m.target)
+        mask = np.zeros(len(faces), dtype=bool)
+        for m in moves:
+            mask[m.faces] = True
+        try:
+            new = M.build_part_graph(vertices, faces, twin, labels, 0, sdf_values, areas,
+                                     rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
+                                     seed_section=seed, section_kinds=kinds, spine_faces=mask)
+        except RuntimeError as exc:
+            return None, f"rebuilding the parts failed ({exc})"
+        new, kept = _keep_part_ids(new, list(tree.kinds) + [M.SPINE] * len(ids), labels)
+        return new, _tunnel_check(faces, tree, new, labels, moves, kept)
+
+    new, why = tree, None
+    accepted = res.moves
+    failed: list[tuple[TN.Move, str]] = []
+    if res.moves:
+        new, why = attempt(res.moves)
+        if why:  # find the move(s) at fault: add them one at a time
+            accepted, new = [], tree
+            for m in res.moves:
+                g, w = attempt(accepted + [m])
+                if w:
+                    failed.append((m, w))
+                else:
+                    accepted, new = accepted + [m], g
+    log["tunnels_to_spines"] = (f"moved {len(accepted)} of {total} tunnel(s) in soma/dendrite parts into spines "
+                                f"({sum(m.new for m in accepted)} new spine part(s))")
+    if accepted and tree.small_spine_faces is not None:
+        new.small_spine_faces = new.small_spine_faces | tree.small_spine_faces
+    final = lambda fs: int(np.bincount(new.labels[fs]).argmax())  # noqa: E731
+    for m in accepted:
+        pid, tid = final(np.flatnonzero(tree.labels == m.part)), final(m.faces)
+        report.entries.append({"part": pid, "target": tid, "faces": int(len(m.faces)), "new": m.new})
+        report.records.setdefault(tid, []).append({"from_part": pid, "faces": int(len(m.faces))})
+        if m.new:
+            report.new_parts.append(tid)
+    if accepted:
+        verts = np.unique(faces[np.concatenate([m.faces for m in accepted])])
+        report.edge_junctions = {i for i, j in enumerate(new.junctions) if np.isin(j.vertices, verts).any()}
+    for m, w in failed:
+        report.entries.append({"part": final(np.flatnonzero(tree.labels == m.part)), "reason": f"the move was undone ({w})"})
+    for p, reasons in res.left.items():
+        for w in reasons:
+            report.entries.append({"part": final(np.flatnonzero(tree.labels == p)), "reason": w})
+    report.entries.sort(key=lambda e: e["part"])
+    return new
+
+
+def _keep_part_ids(new: M.PartGraph, kinds: list[str], labels: np.ndarray) -> tuple[M.PartGraph, bool]:
+    """Give the rebuilt graph's parts their ids from ``labels`` (the id per face it was built from; its
+    parts' kinds are ``kinds``), when every part maps to one of them of the same kind and the
+    attachment tree keeps parents numbered before children; otherwise keep the rebuild's numbering."""
+    n = len(new.kinds)
+    if n != len(kinds):
+        return new, False
+    perm = np.array([np.bincount(labels[new.labels == i], minlength=n).argmax() for i in range(n)])
+    if len(set(perm.tolist())) != n or any(new.kinds[i] != kinds[perm[i]] for i in range(n)):
+        return new, False
+    parent = [-1] * n
+    for i in range(n):
+        if new.parent[i] >= 0:
+            parent[perm[i]] = int(perm[new.parent[i]])
+            if parent[perm[i]] >= perm[i]:
+                return new, False
+    inv = np.argsort(perm)
+    att = [M.JunctionSpec(int(perm[j.parent]), int(perm[j.child]), j.kind, j.vertices) for j in new.junctions]
+    att = (sorted([j for j in att if j.kind == M.ATTACHMENT], key=lambda j: j.child)
+           + sorted([j for j in att if j.kind != M.ATTACHMENT], key=lambda j: (j.parent, j.child)))
+    return M.PartGraph(perm[new.labels], [new.kinds[i] for i in inv], parent, att, new.median_sdf[inv],
+                       new.face_count[inv], new.spine_sdf_threshold, new.report,
+                       small_spine_faces=new.small_spine_faces,
+                       sections=None if new.sections is None else [new.sections[i] for i in inv],
+                       attachment_rule=new.attachment_rule), True
+
+
+def _tunnel_check(faces, old: M.PartGraph, new: M.PartGraph, labels: np.ndarray, moves, kept_ids: bool) -> str | None:
+    """Why the rebuilt graph is not what the moves should give (None: it is)."""
+    if not kept_ids:
+        return "the rebuild changed which parts there are"
+    for m in moves:
+        if np.mean([new.kinds[x] == M.SPINE for x in new.labels[m.faces]]) < 0.9:
+            return "the patch did not end up in a spine part"
+    before = sum(M.patch_genus(faces[old.labels == p]) for p in range(len(old.kinds)) if old.kinds[p] != M.SPINE)
+    after = sum(M.patch_genus(faces[new.labels == p]) for p in range(len(new.kinds)) if new.kinds[p] != M.SPINE)
+    if after != before - len(moves):
+        return f"soma/dendrite parts went from {before} to {after} tunnel(s), not {before - len(moves)}"
+    # faces away from the moved patches (beyond the faces sharing a point with them) keep their part
+    near = TN.vertex_neighbours(faces, np.concatenate([m.faces for m in moves]))
+    away = np.ones(len(faces), dtype=bool)
+    away[near] = False
+    changed = int((new.labels[away] != labels[away]).sum())
+    if changed:
+        return f"{changed} face(s) away from the patch changed part"
+    return None
+
+
 def _tunnels_moved(faces: np.ndarray, tree: M.PartGraph) -> list[str]:
     """Tunnels occur only in spines: a soma/dendrite part must not gain genus from the
     spines D-16 (small) and D-20 (field-of-view caps) merged into it.  Compares the genus of each such part's surface patch
@@ -611,7 +772,10 @@ def _warning_text(w: dict) -> str:
     return f"part {w['part']} ({w['label']}) {w['signal']}: {w['detail']}"
 
 
-def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> list[Junction]:
+def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions,
+                edge_junctions: set[int] = frozenset()) -> list[Junction]:
+    """Cut and cap every junction.  ``edge_junctions``: junctions (by index) that keep their edge boundary
+    (D-34: the loops a moved tunnel patch touches; a plane there could hand the tunnel back to its part)."""
     from .plane import PlaneCutRejected, plane_cut
 
     specs = tree.junctions
@@ -626,6 +790,9 @@ def cut_and_cap(state: MeshState, tree: M.PartGraph, opts: PartitionOptions) -> 
         for jid, spec in enumerate(specs):
             # Earlier cuts never move this loop: a cut touching another part's
             # vertices, or another loop of its own pair, is rejected.
+            if jid in edge_junctions:
+                reasons[jid] = "D-34: a tunnel moved across this boundary; the cut keeps it"
+                continue
             try:
                 res = plane_cut(state, spec.parent, spec.child, loops[jid], band=opts.plane_band,
                                 part_volumes=volumes, reference_volumes=reference)

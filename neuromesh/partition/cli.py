@@ -94,6 +94,10 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--leaf-stub-into-soma", action="store_true",
                     help="C++ behaviour: merge small thick leaves into the soma (default: keep them)%(default).0s")
 
+    mg.add_argument("--no-tunnels-to-spines", dest="tunnels_to_spines", action="store_false",
+                    help="leave tunnels in soma/dendrite parts where they are (by default each one goes into "
+                         "the spine it touches, or a new spine part named 'spine H<n>', D-34)%(default).0s")
+
     pt = p.add_argument_group("point guidance (D-21)")
     pt.add_argument("--points", metavar="CSV",
                     help="labelled points (columns object_name, x_px, y_px, z_slice) that decide the parts: "
@@ -140,6 +144,7 @@ def _partition(args, mesh, sdf, segments, fov_box, points):
         leaf_stub_into_soma=args.leaf_stub_into_soma,
         fov_box=fov_box, fov_margin=args.fov_margin,
         merge_dents=args.merge_dents,
+        tunnels_to_spines=args.tunnels_to_spines,
         plane_band=args.plane_band, check_caps=args.check_caps,
         point_max_distance=args.points_max_distance, point_tie_distance=args.points_tie_distance,
         point_beta=args.points_beta,

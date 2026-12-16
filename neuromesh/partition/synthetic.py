@@ -4,7 +4,9 @@ Soma: sphere at the origin.  Dendrites: two cylinders along +x and -x.
 Spines: a thin neck cylinder topped by a spherical head, standing on a
 dendrite.  ``SyntheticNeuron.spines`` records each neck's base and axis.
 ``handle_spines`` adds spines with a second neck from the dendrite to the same
-head: a tunnel (handle) through a spine, the shape behind D-9's contacts.
+head: a tunnel (handle) through a spine, the shape behind D-9's contacts.  With
+``handle_bridge`` a bar joins a handle spine's two necks just above the dendrite: a
+spine whose ring-shaped base a too-high cut leaves in the dendrite (D-34).
 ``soma_spines`` stand on the soma on a wide cylindrical foot (the thick base
 that segmentation can cut off as its own piece, D-15), and ``stubs`` are short
 dendrite branches from the soma, each with a spine on its tip.
@@ -56,13 +58,17 @@ def make_synthetic_neuron(
     handle_spines: tuple[tuple[int, float, float], ...] = (),
     soma_spines: tuple[tuple[float, float, float, float], ...] = (),
     stubs: tuple[tuple[float, float, float, float], ...] = (),
+    handle_bridge: float | tuple[float, ...] = 0.0,
+    handle_bridge_radius: float | None = None,
 ) -> SyntheticNeuron:
     """Build the neuron.  ``spine_positions`` are (side, distance from soma centre, angle in degrees).
 
     ``soma_spines`` are (polar angle, azimuth in degrees, foot radius, foot height): a spine on
     the soma whose neck rises from a cylindrical foot.  ``stubs`` are (polar angle, azimuth,
     radius, length): a dendrite branch from the soma ending in a hemisphere, with a spine
-    (same neck and head as the others) standing on its tip."""
+    (same neck and head as the others) standing on its tip.  ``handle_bridge`` > 0: a bar (radius
+``handle_bridge_radius``, default the neck's) joins each handle spine's two necks at that height
+above the dendrite surface (several heights: one bar each)."""
     from manifold3d import Manifold
 
     seg_big = 96
@@ -98,6 +104,15 @@ def make_synthetic_neuron(
             neck2 = Manifold.cylinder(float(np.linalg.norm(d)), neck_radius, neck_radius, seg_small)
             neck2 = neck2.transform(np.hstack([_rotation_to(np.array([0.0, 0.0, 1.0]), d), start2[:, None]]))
             body = body + neck2
+            heights = handle_bridge if isinstance(handle_bridge, tuple) else (handle_bridge,)
+            for h in (h for h in heights if h > 0):
+                p1 = base + axis * h
+                u = d / np.linalg.norm(d)
+                p2 = start2 + u * ((p1 - start2) @ axis) / (u @ axis)  # second neck at the same height
+                br = neck_radius if handle_bridge_radius is None else handle_bridge_radius
+                bar = Manifold.cylinder(float(np.linalg.norm(p2 - p1)), br, br, seg_small)
+                bar = bar.transform(np.hstack([_rotation_to(np.array([0.0, 0.0, 1.0]), p2 - p1), p1[:, None]]))
+                body = body + bar
         spines.append(SpineSpec(base, axis, neck_length, neck_radius, head_radius, second))
     def add_spine(body, base, axis, extra=0.0):
         start = base - axis * (0.5 + extra)  # bury the neck in what it stands on
