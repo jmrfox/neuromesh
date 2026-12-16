@@ -26,7 +26,7 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
-from .partition.merge import patch_genus
+from .partition.tunnels import locate_tunnels  # noqa: F401  (part of the viewer's API)
 
 LABEL_COLORS = {"soma": "#8a9096", "dendrite": "#1f6fd1", "spine": "#e8590c", "unsure": "#9b59b6"}
 POINT_STATUS = (  # (key, legend name, colour)
@@ -54,47 +54,6 @@ def _plotly():
 
 
 # --------------------------------------------------------------------------- tunnels
-
-def locate_tunnels(vertices: np.ndarray, faces: np.ndarray, *, genus: int | None = None,
-                   candidates: int = 600, seed: int = 0) -> list[tuple[np.ndarray, float]]:
-    """Where the tunnels (handles) of a closed part are: up to ``genus`` (centre, radius) spots.
-
-    A spot is the centre of a ball whose crop of the surface (the faces with their centre inside)
-    already has genus > 0, so the handle lies within it.  Balls are tried around ``candidates``
-    random face centres with radii doubling from four mean edge lengths up to the part's size;
-    the smallest hits win, and spots closer than 1.5 radii to a chosen one are dropped as the
-    same tunnel.  ``genus`` defaults to the part's own genus.
-    """
-    v = np.asarray(vertices, dtype=np.float64)
-    f = np.asarray(faces, dtype=np.int64)
-    g = patch_genus(f) if genus is None else int(genus)
-    if g <= 0 or len(f) == 0:
-        return []
-    centres = v[f].mean(axis=1)
-    tree = cKDTree(centres)
-    edge = float(np.linalg.norm(v[f[:, 0]] - v[f[:, 1]], axis=1).mean())
-    size = float(np.linalg.norm(v.max(0) - v.min(0)))
-    radii = [4.0 * edge]
-    while radii[-1] < size:
-        radii.append(radii[-1] * 2.0)
-    rng = np.random.default_rng(seed)
-    cand = rng.choice(len(f), size=min(candidates, len(f)), replace=False)
-    hits: list[tuple[float, np.ndarray]] = []
-    for r in radii:
-        for c in cand:
-            idx = tree.query_ball_point(centres[c], r)
-            if len(idx) >= 8 and patch_genus(f[idx]) > 0:
-                hits.append((r, centres[c]))
-        if len(hits) >= 3 * g:
-            break
-    spots: list[tuple[np.ndarray, float]] = []
-    for r, c in sorted(hits, key=lambda h: h[0]):
-        if all(np.linalg.norm(c - s) > 1.5 * max(r, sr) for s, sr in spots):
-            spots.append((c, r))
-        if len(spots) >= g:
-            break
-    return spots
-
 
 def tunnel_spots(results_dir: str | Path, *, verbose: bool = False) -> list[dict]:
     """Tunnels inside the soma and dendrite parts of a results folder (spines may keep theirs).

@@ -370,7 +370,7 @@ def resolve_fov_box(vertices: np.ndarray, fov_box, margin: float) -> tuple[np.nd
 
 class _Regularizer:
     def __init__(self, faces, twin, labels, soma_part, min_faces, report, *, sdf, face_areas, rule,
-                 vertices=None, merge_dents=True, seed_section=None, section_kinds=None):
+                 vertices=None, merge_dents=True, seed_section=None, section_kinds=None, spine_faces=None):
         self.faces = np.asarray(faces, dtype=np.int64)
         self.twin = twin
         self.src, self.tgt = halfedges(self.faces)
@@ -385,6 +385,10 @@ class _Regularizer:
         self.rule = rule
         self.forced_dendrite = np.zeros(len(self.labels), dtype=bool)
         self.forced_spine = np.zeros(len(self.labels), dtype=bool)
+        # D-34: faces a tunnel was moved with: their part is a spine and is never merged away as a dent
+        self.tunnel_faces = (np.zeros(len(self.labels), dtype=bool) if spine_faces is None
+                             else np.asarray(spine_faces, dtype=bool))
+        self.forced_spine |= self.tunnel_faces
         self.vertices = None if vertices is None else np.asarray(vertices, dtype=np.float64)
         self.merge_dents = merge_dents and vertices is not None
         self.spine_threshold = 0.0
@@ -1004,7 +1008,7 @@ class _Regularizer:
         did = False
         touched: set[int] = set()
         for part, ls in per_part.items():
-            if len(ls) != 1 or part == self.soma:
+            if len(ls) != 1 or part == self.soma or self.tunnel_faces[self.labels == part].mean() > 0.5:
                 continue
             loop, nb = ls[0]
             if part in touched or nb in touched or not self.may_merge(part, nb):
@@ -1305,6 +1309,7 @@ def build_part_graph(
     merge_dents: bool = True,
     seed_section: np.ndarray | None = None,
     section_kinds: list[str] | None = None,
+    spine_faces: np.ndarray | None = None,
 ) -> PartGraph:
     """Regularize part boundaries, label parts and choose attachment/contact junctions (D-9).
 
@@ -1320,12 +1325,15 @@ def build_part_graph(
     Those faces keep their part, parts of two sections are never merged, and an
     annotated part takes its kind from ``section_kinds``.  Two annotated spines may
     touch; a spine with no soma/dendrite neighbour attaches to a spine.
+
+    ``spine_faces`` (D-34): faces that carry a tunnel moved out of a soma/dendrite part; a part made
+    mostly of them is a spine and is not merged away as a dent.
     """
     rule = rule or KindRule()
     report = RegularizeReport()
     r = _Regularizer(np.asarray(faces), twin, np.asarray(labels, dtype=np.int64), soma_part, min_faces, report,
                      sdf=sdf, face_areas=face_areas, rule=rule, vertices=vertices, merge_dents=merge_dents,
-                     seed_section=seed_section, section_kinds=section_kinds)
+                     seed_section=seed_section, section_kinds=section_kinds, spine_faces=spine_faces)
     lab, soma, kinds, loops = r.run()
     n = len(kinds)
     part_section = r.part_sections()

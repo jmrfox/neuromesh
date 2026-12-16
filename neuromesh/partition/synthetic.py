@@ -6,7 +6,7 @@ dendrite.  ``SyntheticNeuron.spines`` records each neck's base and axis.
 ``handle_spines`` adds spines with a second neck from the dendrite to the same
 head: a tunnel (handle) through a spine, the shape behind D-9's contacts.  With
 ``handle_bridge`` a bar joins a handle spine's two necks just above the dendrite: a
-spine whose ring-shaped base a too-high cut leaves in the dendrite (D-29).
+spine whose ring-shaped base a too-high cut leaves in the dendrite (D-34).
 ``soma_spines`` stand on the soma on a wide cylindrical foot (the thick base
 that segmentation can cut off as its own piece, D-15), and ``stubs`` are short
 dendrite branches from the soma, each with a spine on its tip.
