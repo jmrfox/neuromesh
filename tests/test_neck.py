@@ -66,7 +66,7 @@ def test_ordinary_spine_is_unchanged():
     """A spine on a tall foot (D-15: as high as it is wide) keeps its foot; so does one with almost no
     foot (its neck is its base, and the head's round tip tapers to a point, which is not a neck)."""
     for foot in ((0.8, 1.2), (0.25, 0.1)):
-        syn, spec, seg = _soma_spine(*foot)
+        syn, _spec, seg = _soma_spine(*foot)
         on = _graph(syn, seg)
         off = _graph(syn, seg, spine_neck_ratio=0)
         assert np.array_equal(on.labels, off.labels), foot
@@ -78,7 +78,7 @@ def test_only_a_flat_base_moves(height, moved):
     """D-33: a foot of radius 2 under a narrow neck moves only when it is flat (0.3 high).  Low but
     real feet (0.9 high, about a quarter as high as wide) and taller ones stay with their spine,
     logged as neck_kept with their height.  The line falls between heights 0.3 and 0.9."""
-    syn, spec, seg = _soma_spine(2.0, height)
+    syn, _spec, seg = _soma_spine(2.0, height)
     on = _graph(syn, seg)
     (case,) = [c for c in on.report.cases if c["kind"].startswith("neck_")]
     assert case["ratio"] < 0.25
@@ -96,7 +96,7 @@ _TWO_HEADS = dict(extra=((15.0, 0.0, 0.25, 0.5),), head_radius=0.8)
 def test_second_head_beyond_the_neck_keeps_the_base():
     """A second spine on the plate, with no points, is big enough to be a spine of its own: giving
     it to the soma with the plate would lose it, so the base stays and the reason is logged."""
-    syn, spec, seg = _soma_spine(2.0, 0.3, **_TWO_HEADS)
+    syn, _spec, seg = _soma_spine(2.0, 0.3, **_TWO_HEADS)
     on = _graph(syn, seg)
     (case,) = [c for c in on.report.cases if c["kind"].startswith("neck_")]
     assert case["kind"] == "neck_kept" and "big enough" in case["reason"]
@@ -115,7 +115,7 @@ def _seeds(syn, seg, *centres):
 def test_points_on_two_heads_keep_the_base():
     """With a labelled point on each head, both pieces beyond the neck hold the spine's points:
     moving the base would split the spine in two, so it stays (logged)."""
-    syn, spec, seg = _soma_spine(2.0, 0.3, **_TWO_HEADS)
+    syn, _spec, seg = _soma_spine(2.0, 0.3, **_TWO_HEADS)
     tops = [s.base + s.axis * (s.neck_length + 1.6 * s.head_radius) for s in syn.spines]
     on = _graph(syn, seg, **_seeds(syn, seg, *tops))
     (case,) = [c for c in on.report.cases if c["kind"].startswith("neck_")]
@@ -139,7 +139,7 @@ def test_tunnel_guard_keeps_the_base(monkeypatch):
     import neuromesh.partition.merge as M
 
     real = M.patch_genus
-    syn, spec, seg = _soma_spine(2.0, 0.3)
+    syn, _spec, seg = _soma_spine(2.0, 0.3)
     v = np.asarray(syn.mesh.vertices)
     rho = np.linalg.norm(v[:, :2], axis=1)
     top = np.flatnonzero((v[:, 2] > syn.soma_radius + 0.2) & (rho > 1.0) & (rho < 1.8))
@@ -164,7 +164,7 @@ def test_off_changes_nothing():
     """0 turns the rule off: the plate stays in the spine and nothing is logged."""
     syn, spec, seg = _soma_spine(2.0, 0.3)
     g = _graph(syn, seg, spine_neck_ratio=0)
-    sp, sel = _spine_faces(syn, g)
+    _sp, sel = _spine_faces(syn, g)
     t = syn.mesh.triangles_center @ spec.axis - syn.soma_radius
     assert sel[t > 0.05].all()
     assert not [c for c in g.report.cases if c["kind"].startswith("neck_")]
@@ -172,9 +172,9 @@ def test_off_changes_nothing():
 
 def test_ring_lengths_of_a_cylinder():
     """The ring length at each walking distance up an open cylinder is its circumference."""
-    from neuromesh.partition.neck import ring_lengths, walking_distance
-
     import trimesh
+
+    from neuromesh.partition.neck import ring_lengths, walking_distance
 
     m = trimesh.creation.cylinder(radius=1.0, height=4.0, sections=64)
     v, f = np.asarray(m.vertices), np.asarray(m.faces)

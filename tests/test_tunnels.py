@@ -186,3 +186,25 @@ def test_two_rings_are_taken_one_at_a_time_and_nothing_else_moves():
     targets = {e["target"] for e in report.entries}
     assert changed.any() and set(new.labels[changed].tolist()) <= targets
     assert set(tree.labels[changed].tolist()) == {report.entries[0]["part"]}
+
+
+def test_neck_rule_keeps_a_base_holding_a_moved_tunnel(toric):
+    """D-30 runs again when D-34 rebuilds the parts: a spine whose base now holds the ring D-34 moved
+    into it keeps that base (D-30 never undoes a tunnel move), and the tunnel stays in the spine."""
+    from neuromesh.partition import pipeline as PL
+    from neuromesh.partition.pipeline import PartitionOptions
+
+    m = toric.mesh
+    f = np.asarray(m.faces, dtype=np.int64)
+    v = np.asarray(m.vertices)
+    twin = twin_halfedges(f, len(v))
+    sdf = _sdf(toric)
+    opts = PartitionOptions(min_faces=10)
+    assert opts.spine_neck_ratio > 0
+    tree = build_part_graph(v, f, twin, _segments(toric), 0, sdf, m.area_faces, rule=opts.kind_rule(), min_faces=10)
+    log = {}
+    new = PL._fix_tunnels(v, f, twin, sdf, m.area_faces, tree, None, opts, log, PL._TunnelReport())
+    assert log["tunnels_to_spines"].startswith("moved 1 of 1"), log
+    kept = [c for c in new.report.cases if c["kind"] == "neck_kept"]
+    assert [c["reason"] for c in kept] == ["the base holds a tunnel moved out of its parent (D-34)"]
+    assert not [c for c in new.report.cases if c["kind"] == "neck_moved"]
