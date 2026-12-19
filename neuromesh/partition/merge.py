@@ -953,8 +953,7 @@ class _Regularizer:
         holds them stays spine.  Not moved, logged as ``neck_kept`` with the reason: a base that
         stands up off its parent (``NECK_MAX_HEIGHT``: a foot, not a plate), a move that would add
         a tunnel to the parent's surface (D-9; a base whose tunnel the parent's count already
-        includes is not caught), a base that holds faces D-34 moved out of a soma/dendrite part
-        (so this rule never undoes a tunnel move), points in more than one piece beyond the neck, or a piece
+        includes is not caught), points in more than one piece beyond the neck, or a piece
         beyond the neck without the points that is big enough to be a spine of its own.  Each spine is
         looked at once; moves are logged as ``neck_moved``."""
         ratio = self.rule.spine_neck_ratio
@@ -1004,8 +1003,6 @@ class _Regularizer:
                 # the search stops before the nearest point, so every point lies beyond the cut;
                 # points in two pieces there (a second head) would split the spine in two
                 reason = "the spine's points lie in more than one piece beyond the neck"
-            elif self.tunnel_faces[moved].any():
-                reason = "the base holds a tunnel moved out of its parent (D-34)"
             else:
                 for c in set(comp[beyond & ~kept].tolist()):
                     if self.face_areas[comp == c].sum() > big and (comp == c).sum() >= self.min_faces:

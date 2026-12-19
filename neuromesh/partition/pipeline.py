@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -99,6 +99,11 @@ class PartitionOptions:
             fov_margin=self.fov_margin,
             spine_neck_ratio=self.spine_neck_ratio,
         )
+
+    def kind_rule_without_neck(self) -> M.KindRule:
+        """The same rule with D-30 off: for the clean-up passes whose neck decisions would not be kept
+        (the points-free shape pass when points are given, and D-34's rebuild)."""
+        return replace(self, spine_neck_ratio=0.0).kind_rule()
 
 
 @dataclass
@@ -336,8 +341,11 @@ def partition_mesh(
     log.update(merged_segments=mr.segments_after, merge_operations=len(mr.merges),
                merge_rules=dict(_count(r.rule for r in mr.merges)),
                soma_segment=mr.soma_segment, merge_spine_sdf_threshold=f"{mr.spine_sdf_threshold:.6g}")
+    # D-30 with points: only the guided pass decides (its cases are the ones logged), so the shape
+    # pass leaves every spine whole, and the seeds of spines without points keep their plates
+    shape_rule = opts.kind_rule() if points is None else opts.kind_rule_without_neck()
     tree = M.build_part_graph(vertices, faces, twin, mr.labels, mr.soma_segment, sdf_values, areas,
-                              rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents)
+                              rule=shape_rule, min_faces=opts.min_faces, merge_dents=opts.merge_dents)
     reg = tree.report
     log.update(
         regularize_faces_moved=reg.faces_moved,
@@ -659,8 +667,10 @@ def _fix_tunnels(vertices, faces, twin, sdf_values, areas, tree: M.PartGraph, gu
         for m in moves:
             mask[m.faces] = True
         try:
+            # D-30 off: the labels already hold every neck move; a new one here could only undo a
+            # tunnel move or change faces away from the patch (which _tunnel_check rejects)
             new = M.build_part_graph(vertices, faces, twin, labels, 0, sdf_values, areas,
-                                     rule=opts.kind_rule(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
+                                     rule=opts.kind_rule_without_neck(), min_faces=opts.min_faces, merge_dents=opts.merge_dents,
                                      seed_section=seed, section_kinds=kinds, spine_faces=mask)
         except RuntimeError as exc:
             return None, f"rebuilding the parts failed ({exc})"

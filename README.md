@@ -147,7 +147,10 @@ spine's base reads as thick as the soma:
   enough to be a spine itself. A labelled point on the base keeps the whole base, because the neck is only
   searched for before the nearest point. On `cell_wrapped_simplified_1cc.obj` with points it changes only spine
   TS58 (ratio 0.07); the next closest spines measure 0.45 and 0.5. The rule runs after the D-15 joins and before
-  D-16, so a trimmed spine is then judged by its new size.
+  D-16, so a trimmed spine is then judged by its new size. It runs in one clean-up pass only: the shape pass
+  without `--points`, the points-guided pass with them (the shape pass then leaves every spine whole, so a spine
+  without points is seeded with its full shape). It is off in the rebuild after the D-34 tunnel moves, whose
+  labels already hold every neck move.
 - **Spine size threshold (D-16).** A spine smaller than `--spine-min-area-fraction` of the surface (default
   0.0002 = 0.02%) joins the soma or dendrite it attaches to (its parent, as above). Each
   merge is logged as `spine_below_min_area` with its location. 0 turns this off.
