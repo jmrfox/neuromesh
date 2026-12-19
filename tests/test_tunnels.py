@@ -186,3 +186,35 @@ def test_two_rings_are_taken_one_at_a_time_and_nothing_else_moves():
     targets = {e["target"] for e in report.entries}
     assert changed.any() and set(new.labels[changed].tolist()) <= targets
     assert set(tree.labels[changed].tolist()) == {report.entries[0]["part"]}
+
+
+def test_neck_rule_is_off_in_the_tunnel_rebuild(toric, monkeypatch):
+    """D-34's rebuild runs the part clean-up again with D-30 off: the labels already hold every neck
+    move, and a new one there could only give the ring back or change faces away from the patch.  On
+    the toric model the spine that takes the ring has that ring on the base side of its neck, so with
+    the rule on the base would be looked at again."""
+    from neuromesh.partition import merge as MG
+    from neuromesh.partition import pipeline as PL
+    from neuromesh.partition.pipeline import PartitionOptions
+
+    m = toric.mesh
+    f = np.asarray(m.faces, dtype=np.int64)
+    v = np.asarray(m.vertices)
+    twin = twin_halfedges(f, len(v))
+    sdf = _sdf(toric)
+    opts = PartitionOptions(min_faces=10)
+    assert opts.spine_neck_ratio > 0
+    tree = build_part_graph(v, f, twin, _segments(toric), 0, sdf, m.area_faces, rule=opts.kind_rule(), min_faces=10)
+    ratios = []
+    real = MG.build_part_graph
+
+    def spy(*a, **kw):
+        ratios.append(kw["rule"].spine_neck_ratio)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(PL.M, "build_part_graph", spy)
+    log = {}
+    new = PL._fix_tunnels(v, f, twin, sdf, m.area_faces, tree, None, opts, log, PL._TunnelReport())
+    assert log["tunnels_to_spines"].startswith("moved 1 of 1"), log
+    assert ratios and all(r == 0 for r in ratios)
+    assert not [c for c in new.report.cases if c["kind"].startswith("neck_")]

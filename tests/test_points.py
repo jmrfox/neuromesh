@@ -234,3 +234,24 @@ def test_spines_without_points_are_named(synthetic, synthetic_sdf, tmp_path):
     plain = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf)
     assert all(p.has_points is None and p.section is None for p in plain.parts)
     assert "has_points" not in (plain.save(tmp_path / "plain") / "parts.json").read_text()
+
+
+def test_neck_rule_runs_only_in_the_guided_pass(synthetic, synthetic_sdf, monkeypatch):
+    """D-30 with points: the points-free shape pass leaves every spine whole, so only the guided pass
+    decides (its cases are the ones logged), and D-34's rebuild runs with the rule off too."""
+    from neuromesh.partition import merge as MG
+    from neuromesh.partition import pipeline as PL
+
+    ratios = []
+    real = MG.build_part_graph
+
+    def spy(*a, **kw):
+        ratios.append(kw["rule"].spine_neck_ratio)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(PL.M, "build_part_graph", spy)
+    r = partition_mesh(synthetic.mesh, cut_mode="plane", sdf=synthetic_sdf, points=_points(synthetic), **SMALL)
+    assert r.checks.ok, r.checks.failures
+    assert ratios[0] == 0 and ratios[1] > 0  # shape pass off, guided pass on
+    assert all(x == 0 for x in ratios[2:])  # D-34 rebuilds, if any
+    assert r.log["neck_rule"].startswith("neck ring <=")
